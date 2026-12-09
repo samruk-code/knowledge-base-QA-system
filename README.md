@@ -62,4 +62,4 @@ Not available yet. Setup instructions will be added in Phase 0.
 
 ## License
 
-To be decided.
+[MIT](LICENSE)
