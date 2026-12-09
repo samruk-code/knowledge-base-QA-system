@@ -1,2 +1,3 @@
 # Docs selection
-I used AI generated docs for fictional comapny called Men's Fashion. 
+This is my personal project to master RAG. So, I decided to use AI generated contents instead of real docs. 
+
