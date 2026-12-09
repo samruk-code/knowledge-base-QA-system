@@ -2,8 +2,6 @@
 
 A question-answering agent over a private document corpus. It retrieves relevant passages, synthesizes a grounded answer with source citations, and says "I don't know" when the evidence isn't there.
 
-> **Status:** early planning. Nothing is implemented yet. See [ROADMAP.md](ROADMAP.md) for the plan.
-
 This is a portfolio project and a learning vehicle for modern, AI-assisted software engineering practices: eval-driven development, CI that guards quality, observability, and guardrails.
 
 ## Goals
@@ -43,21 +41,38 @@ Python, FastAPI, Pydantic, Postgres with pgvector, Anthropic SDK, `uv`, `ruff`, 
 
 ```
 .
-├── README.md
-├── ROADMAP.md
-└── system-design/
-    └── Knowledge Base Q&A System.pdf   # original design document
+├── .github/workflows/ci.yml   # lint, format, types, tests
+├── data/eval/                 # golden set and eval runs (Phase 2)
+├── docs/
+│   ├── corpus/                # synthetic "Man's Fashion" documents
+│   └── decisions/             # ADRs
+├── scripts/                   # ops scripts, db init
+├── src/kbqa/                  # application package
+├── system-design/             # original design document
+├── tests/                     # unit and integration tests
+├── CLAUDE.md                  # conventions and commands
+├── docker-compose.yml         # Postgres + pgvector
+├── pyproject.toml
+└── ROADMAP.md
 ```
-
-More directories (source, tests, eval data, docs) will appear as the roadmap progresses.
 
 ## Getting started
 
-Not available yet. Setup instructions will be added in Phase 0.
+Requires [uv](https://docs.astral.sh/uv/) and Docker.
+
+```bash
+uv sync
+cp .env.example .env            # then add your ANTHROPIC_API_KEY
+docker compose up -d            # Postgres + pgvector
+uv run pre-commit install
+uv run pytest
+```
 
 ## Documentation
 
 - [ROADMAP.md](ROADMAP.md): phased plan with task checklists
+- [docs/decisions/](docs/decisions/): architecture decision records
+- [CLAUDE.md](CLAUDE.md): commands and conventions
 - [system-design/](system-design/): the system design document this project follows
 
 ## License
