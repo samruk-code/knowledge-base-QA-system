@@ -1,5 +1,6 @@
 """Answer a question from retrieved chunks, with API-provided citations."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -74,25 +75,38 @@ def _search_result(hit: SearchHit) -> BetaSearchResultBlockParam:
 
 
 def generate(
-    client: anthropic.Anthropic, model: str, question: str, hits: list[SearchHit]
+    client: anthropic.Anthropic,
+    model: str,
+    question: str,
+    hits: list[SearchHit],
+    on_text: Callable[[str], None] | None = None,
 ) -> Answer:
+    """With `on_text`, the text is passed on as it is written, before any check. Only the
+    returned answer is checked, so the caller must replace what it showed with it."""
     if not hits:
         return Answer(NO_ANSWER, [], 0, 0)
 
+    request: dict[str, Any] = {
+        "model": model,
+        "max_tokens": 4000,  # includes thinking
+        "system": SYSTEM,
+        "output_config": {"effort": "low"},
+        **fallback_options(model),
+        "messages": [
+            {
+                "role": "user",
+                "content": [*map(_search_result, hits), {"type": "text", "text": question}],
+            }
+        ],
+    }
     with span("model_call", purpose="answer", model=model) as call:
-        response = client.beta.messages.create(
-            model=model,
-            max_tokens=4000,  # includes thinking
-            system=SYSTEM,
-            output_config={"effort": "low"},
-            **fallback_options(model),
-            messages=[
-                {
-                    "role": "user",
-                    "content": [*map(_search_result, hits), {"type": "text", "text": question}],
-                }
-            ],
-        )
+        if on_text is None:
+            response = client.beta.messages.create(**request)
+        else:
+            with client.beta.messages.stream(**request) as stream:
+                for piece in stream.text_stream:
+                    on_text(piece)
+                response = stream.get_final_message()
         call.update(
             served_by=response.model,
             stop_reason=response.stop_reason,

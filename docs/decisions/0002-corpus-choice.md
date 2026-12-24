@@ -1,7 +1,6 @@
 # ADR 0002: Corpus choice
 
 - **Status:** Accepted
-- **Date:** 2026-12-09
 
 ## Context
 

@@ -1,0 +1,9 @@
+# Only what the Dockerfile copies is sent, so that secrets cannot end up in the image.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src
+!scripts
+!docs/corpus
+**/__pycache__

@@ -32,6 +32,13 @@ dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.6",
 ]
+ui = [
+    "httpx>=0.29.0",
+    "streamlit>=1.69.0",
+]
+
+[tool.uv]
+default-groups = ["dev", "ui"]
 
 [tool.ruff]
 line-length = 100

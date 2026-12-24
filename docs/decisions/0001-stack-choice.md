@@ -1,7 +1,6 @@
 # ADR 0001: Stack choice
 
 - **Status:** Accepted
-- **Date:** 2026-12-09
 
 ## Context
 

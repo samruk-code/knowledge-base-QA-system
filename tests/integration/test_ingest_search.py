@@ -197,6 +197,8 @@ def test_traces_feedback_report_and_purge(conn: psycopg.Connection) -> None:
     for expected in ("pipeline", "model_call answer", "fallback_model", "search_documents", "down"):
         assert expected in text
 
+    assert store.spent(timedelta(hours=24)) == 0.0
+
     assert store.purge(30) == 0
     conn.execute("UPDATE requests SET created_at = now() - interval '31 days'")
     assert store.purge(30) == 1

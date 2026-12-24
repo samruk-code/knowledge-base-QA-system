@@ -83,6 +83,15 @@ class TraceStore:
         ).fetchone()
         return row is not None
 
+    def spent(self, window: timedelta) -> float:
+        """Cost in US dollars of the questions asked within `window`."""
+        row = self.conn.execute(
+            "SELECT coalesce(sum(cost_usd), 0) FROM requests WHERE created_at > now() - %s",
+            (window,),
+        ).fetchone()
+        assert row is not None
+        return float(row[0])
+
     def purge(self, days: int) -> int:
         """Delete traces older than `days`, and their feedback."""
         cursor = self.conn.execute(

@@ -9,7 +9,12 @@ from kbqa import embeddings
 class FakeModel:
     dimensions = embeddings.EMBEDDING_DIMENSIONS
 
-    def __init__(self, name: str) -> None:
+    cached = True
+
+    def __init__(self, name: str, local_files_only: bool = False) -> None:
+        if local_files_only and not self.cached:
+            raise OSError("not in the cache")
+        self.downloaded = not local_files_only
         self.calls: list[dict[str, Any]] = []
 
     def encode(self, texts: list[str], **kwargs: Any) -> np.ndarray:
@@ -42,3 +47,14 @@ def test_wrong_dimensions_raise(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(ValueError, match="384"):
         embeddings.LocalEmbedder("fake").embed(["a"], "document")
+
+
+@pytest.mark.parametrize(("cached", "downloaded"), [(True, False), (False, True)])
+def test_downloads_only_what_is_not_cached(
+    monkeypatch: pytest.MonkeyPatch, cached: bool, downloaded: bool
+) -> None:
+    monkeypatch.setattr(FakeModel, "cached", cached)
+
+    model = cast(FakeModel, embeddings.LocalEmbedder("fake")._model)
+
+    assert model.downloaded is downloaded

@@ -53,6 +53,12 @@ class Settings(BaseSettings):
     max_concurrent_requests: int = 4  # the local models are shared, so more would only queue
     trace_retention_days: int = 30
     prompt_caching: bool = True  # on the agent loop
+    max_daily_cost_usd: float = 1.0  # across all callers, over 24 hours; 0 is off
+    # A front end that sends this as X-Proxy-Secret may name its visitor's address in
+    # X-Client-Address, so that visitors are rate limited one by one.
+    proxy_secret: SecretStr = SecretStr("")
+    commit: str = ""  # recorded in traces where there is no git checkout
+    api_url: str = "http://localhost:8000"  # where the Streamlit front end finds the API
 
     @field_validator("api_keys")
     @classmethod

@@ -1,7 +1,6 @@
 # ADR 0007: Observability and cost control
 
 - **Status:** Accepted
-- **Date:** 2026-12-24
 
 ## Decisions
 
@@ -34,3 +33,5 @@
 ## Results
 
 - A trace write takes 14 ms at P50 and 23 ms at P95 on a laptop, against a target of 20 ms.
+- On a live repeat request, both agent calls read the tools and system prompt from the cache.
+  The effect on cost across the eval set is not measured: the API credit ran out.

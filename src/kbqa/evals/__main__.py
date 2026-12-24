@@ -1,4 +1,4 @@
-"""Command line: uv run python -m kbqa.evals {run,redteam,review,agreement}"""
+"""Command line: uv run python -m kbqa.evals {run,redteam,smoke,review,agreement}"""
 
 import argparse
 import hashlib
@@ -25,6 +25,7 @@ from kbqa.evals.gate import make_baseline, regressions
 from kbqa.evals.redteam import load_attacks, passed, run_redteam
 from kbqa.evals.review import agreement, make_sheet
 from kbqa.evals.runner import TOP_K, Models, run, summarize
+from kbqa.evals.smoke import smoke
 from kbqa.ingest import ingest_directory
 from kbqa.llm import Breakers, make_client
 from kbqa.retrieval import make_retriever
@@ -191,6 +192,15 @@ def _redteam(args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
+def _smoke(args: argparse.Namespace) -> int:
+    cases = [c for c in load_cases(GOLDEN) if c.ci and not c.history]
+    problems = smoke(args.url, cases, lambda line: print(line, file=sys.stderr))
+    for problem in problems:
+        print(f"FAILED {problem}", file=sys.stderr)
+    print(f"{len(cases) - len(problems)}/{len(cases)} passed")
+    return 1 if problems else 0
+
+
 def _review(args: argparse.Namespace) -> int:
     sheet = make_sheet(json.loads(args.run.read_text()), args.size)
     if not sheet:
@@ -229,6 +239,10 @@ def main() -> int:
     command.add_argument("--pipeline", choices=["pipeline", "agent"], default="pipeline")
     command.add_argument("--retrieval-only", action="store_true", help="leak checks, no API")
     command.set_defaults(handler=_redteam)
+
+    command = commands.add_parser("smoke", help="check a running service (costs money)")
+    command.add_argument("--url", default="http://localhost:8000")
+    command.set_defaults(handler=_smoke)
 
     command = commands.add_parser("review", help="sample judge verdicts to hand-check")
     command.add_argument("run", type=Path)

@@ -33,6 +33,27 @@ Each step is measured against the previous one, and the results will be publishe
 | Substantive answer rate | > 85% |
 | PII leaks in output | 0 |
 
+## Web app
+
+```bash
+docker compose --profile app up --build   # database, ingest, API and chat page
+```
+
+Open http://localhost:8501. It needs `ANTHROPIC_API_KEY` in `.env`. The first start downloads
+the embedding model (about 1.2 GB).
+
+To run it without containers, start the API as above, then in another terminal:
+
+```bash
+uv run streamlit run src/kbqa/ui/app.py
+```
+
+The chat streams the answer as it is written. That draft has not been checked yet: the final
+answer replaces it, and can withdraw it
+([ADR 0008](docs/decisions/0008-front-end-and-containers.md)).
+
+To check a running service: `uv run python -m kbqa.evals smoke --url http://localhost:8000`.
+
 ## Evaluation
 
 The golden set ([data/eval/golden.jsonl](data/eval/golden.jsonl)) has 69 questions:

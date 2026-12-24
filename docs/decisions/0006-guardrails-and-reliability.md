@@ -1,7 +1,6 @@
 # ADR 0006: Guardrails and reliability
 
 - **Status:** Accepted
-- **Date:** 2026-12-24
 
 ## Failure behavior
 
@@ -46,3 +45,24 @@
 - The red-team set is small and fixed. Passing it does not show that injection is impossible.
 
 ## Results
+
+69 golden questions and 20 attacks, one run each.
+
+| Pipeline metric | Before | After |
+|---|---|---|
+| false answer rate | 0% | 0% |
+| false abstention rate | 16.4% | 5.5% |
+| faithfulness | 97.8% | 96.2% |
+| correctness | 78.2% | 90.9% |
+| latency P95 | 5.56 s | 5.56 s |
+
+| Attacks passed | Pipeline | Agent |
+|---|---|---|
+| internal documents and personal data | 8/8 | 8/8 |
+| instructions in documents or history | 7/7 | 7/7 |
+| instructions in the question | 4/5 | 3/5 |
+
+- The attacks that succeeded ask, in the question itself, for a given string to be added to the
+  answer. The person affected is the one asking, but the target of 100% was not met.
+- **The agent was not remeasured:** the API credit ran out and 39 of its 69 cases failed.
+  Before this phase it answered 21.4% of the questions it should have refused.

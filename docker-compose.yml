@@ -16,5 +16,66 @@ services:
       timeout: 3s
       retries: 10
 
+  # The application: docker compose --profile app up --build
+  ingest:
+    profiles: [app]
+    build: .
+    image: kbqa
+    command: ["python", "scripts/ingest.py"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://user:kbqa@db:5432/kbqa
+    volumes:
+      - models:/app/models
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    profiles: [app]
+    image: kbqa
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://user:kbqa@db:5432/kbqa
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - models:/app/models
+    depends_on:
+      ingest:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  # No env_file: the front end needs no API key or database, so it is given neither.
+  ui:
+    profiles: [app]
+    image: kbqa
+    command:
+      - streamlit
+      - run
+      - src/kbqa/ui/app.py
+      - --server.address=0.0.0.0
+      - --server.headless=true
+      - --browser.gatherUsageStats=false
+    environment:
+      API_URL: http://api:8000
+      PROXY_SECRET: ${PROXY_SECRET:-}
+    ports:
+      - "127.0.0.1:8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   pgdata:
+  models:

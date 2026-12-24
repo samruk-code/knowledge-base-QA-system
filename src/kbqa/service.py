@@ -1,6 +1,7 @@
 """One question, from input checks to output checks. The API and the red-team eval share it."""
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -12,7 +13,7 @@ from kbqa.agent.usage import Tokens, Usage
 from kbqa.condense import condense, trim
 from kbqa.config import Settings
 from kbqa.generate import Answer, Citation, generate
-from kbqa.guardrails import BLOCKED, in_scope, redact
+from kbqa.guardrails import BLOCKED, StreamRedactor, in_scope, redact
 from kbqa.llm import Breakers, CircuitOpen, is_transient
 from kbqa.models import SearchHit
 from kbqa.observability import event
@@ -60,8 +61,26 @@ class Reply:
     usage: Usage
 
 
+# Told what is happening while a reply is made: {"type": "status", "message": ...},
+# {"type": "token", "text": ...} or {"type": "reset"} (drop the tokens so far).
+OnEvent = Callable[[dict[str, str]], None]
+
+AGENT_STATUS = {
+    "rewrite": "Planning the searches",
+    "search_documents": "Searching the knowledge base",
+    "filter_and_search": "Searching the knowledge base",
+    "get_document_by_id": "Reading a document",
+    "check_query_scope": "Checking the question",
+}
+
+
 def _generate(
-    services: Services, question: str, hits: list[SearchHit], usage: Usage, degraded: list[str]
+    services: Services,
+    question: str,
+    hits: list[SearchHit],
+    usage: Usage,
+    degraded: list[str],
+    on_event: OnEvent | None,
 ) -> Answer | None:
     """The first model that answers, or None if the service is failing for all of them."""
     settings = services.settings
@@ -71,10 +90,31 @@ def _generate(
         degraded.append(COST_CAP)
         return None
     models = dict.fromkeys(m for m in (settings.llm_model, settings.fallback_model) if m)
+    streamed = False
+
+    def stream_to(on_event: OnEvent) -> Callable[[str], None]:
+        redactor = StreamRedactor()
+
+        def on_text(piece: str) -> None:
+            nonlocal streamed
+            if text := redactor.feed(piece):
+                if not streamed:
+                    event("first_token")
+                    streamed = True
+                on_event({"type": "token", "text": text})
+
+        return on_text
+
     for number, model in enumerate(models):
+        if streamed and on_event:  # the last model stopped part way
+            on_event({"type": "reset"})
+            streamed = False
+        options = {"on_text": stream_to(on_event)} if on_event else {}
         try:
             answer = services.breakers.get(model).call(
-                lambda model=model: generate(services.client, model, question, hits)
+                lambda model=model, options=options: generate(
+                    services.client, model, question, hits, **options
+                )
             )
         except CircuitOpen:
             logger.warning("circuit open for %s", model)
@@ -103,6 +143,7 @@ def respond(
     mode: Mode = "pipeline",
     top_k: int = 5,
     usage: Usage | None = None,
+    on_event: OnEvent | None = None,
 ) -> Reply:
     """Raises `anthropic.APIError` for a request of ours that the API rejects,
     `GenerationError` if the model does not finish, and `psycopg.OperationalError` if the
@@ -116,10 +157,15 @@ def respond(
 
     standalone = question
 
+    def status(message: str) -> None:
+        if on_event:
+            on_event({"type": "status", "message": message})
+
     def affordable() -> bool:
         return usage.cost_usd < settings.max_request_cost_usd
 
     if (session.turns or session.summary) and affordable():
+        status("Reading the conversation")
         session = trim(
             client,
             settings.small_model,
@@ -172,8 +218,14 @@ def respond(
         agent = make_agent(settings, client, services.retriever, services.breakers)
         # What is left of the cap after rewriting and the scope check.
         agent = replace(agent, cost_budget_usd=settings.max_request_cost_usd - usage.cost_usd)
+
+        def on_step(tool: str) -> None:
+            if tool in AGENT_STATUS:
+                status(AGENT_STATUS[tool])
+
+        status("Thinking about the question")
         try:
-            result = run_agent(agent, conn, standalone, visibility, filters)
+            result = run_agent(agent, conn, standalone, visibility, filters, on_step)
         except CircuitOpen:
             logger.warning("circuit open for %s", agent.model)
         except anthropic.APIError as error:
@@ -196,10 +248,12 @@ def respond(
         # A budget that ran out says nothing about what the knowledge base holds.
         degraded.append(AGENT_FALLBACK)
 
+    status("Searching the knowledge base")
     hits = services.retriever.retrieve(
         conn, standalone, visibility=visibility, top_k=top_k, filters=filters, degraded=degraded
     )
-    answer = _generate(services, standalone, hits, usage, degraded)
+    status("Writing the answer")
+    answer = _generate(services, standalone, hits, usage, degraded, on_event)
     if answer is None:
         degraded.append(NO_GENERATION)
         passages = [

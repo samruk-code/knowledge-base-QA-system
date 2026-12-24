@@ -1,19 +1,26 @@
 """HTTP API."""
 
+import contextlib
 import hashlib
+import hmac
+import json
 import logging
 import subprocess
-from collections.abc import Iterator
-from datetime import date
+from collections.abc import Callable, Iterator
+from contextvars import copy_context
+from dataclasses import dataclass
+from datetime import date, timedelta
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Literal
+from queue import Queue
+from threading import Thread
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 import anthropic
 import psycopg
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -33,7 +40,7 @@ from kbqa.pricing import PRICES
 from kbqa.ratelimit import Limits
 from kbqa.retrieval import Retriever, make_retriever
 from kbqa.search import Filters
-from kbqa.service import Services, respond
+from kbqa.service import OnEvent, Reply, Services, respond
 from kbqa.sessions import Session, SessionStore
 from kbqa.tracestore import Rating, RequestRecord, TraceStore
 
@@ -126,6 +133,8 @@ class CitationOut(BaseModel):
     url: str
     chunk_id: int
     cited_text: str
+    chunk_text: str = ""  # the whole source chunk, with personal data removed
+    last_updated: date | None = None
 
 
 class QueryResponse(BaseModel):
@@ -163,7 +172,12 @@ def get_limits() -> Limits:
     )
 
 
-def _address(request: Request) -> str:
+def _address(request: Request, settings: Settings) -> str:
+    secret = settings.proxy_secret.get_secret_value()
+    sent = request.headers.get("x-proxy-secret")
+    visitor = request.headers.get("x-client-address")
+    if secret and sent and visitor and hmac.compare_digest(sent.encode(), secret.encode()):
+        return visitor[:64]
     return request.client.host if request.client else "unknown"
 
 
@@ -178,7 +192,7 @@ def get_principal(
     x_api_key: Annotated[str | None, Header()] = None,
 ) -> Principal:
     """Who is asking, if they have not asked too often."""
-    address = _address(request)
+    address = _address(request, settings)
     if x_api_key is not None and (wait := limits.auth_failures.wait(address, take=False)):
         raise _too_many(wait)  # even a right key, or guessing could go on
     principal = authenticate(x_api_key, settings.api_keys)
@@ -199,6 +213,34 @@ def get_slot(limits: Annotated[Limits, Depends(get_limits)]) -> Iterator[None]:
         yield
     finally:
         limits.slots.release()
+
+
+DAILY_LIMIT = "The daily limit of this demo is used up. Please try again tomorrow."
+
+
+def check_budget(settings: Settings, conn: psycopg.Connection) -> None:
+    """Soft: questions already running can take the total somewhat past the limit."""
+    limit = settings.max_daily_cost_usd
+    if limit and TraceStore(conn).spent(timedelta(hours=24)) >= limit:
+        raise HTTPException(429, DAILY_LIMIT, headers={"Retry-After": "3600"})
+
+
+def get_budget(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> Callable[[psycopg.Connection], None]:
+    return lambda conn: check_budget(settings, conn)
+
+
+Connect = Callable[[], contextlib.AbstractContextManager[psycopg.Connection]]
+
+
+def get_connector(settings: Annotated[Settings, Depends(get_settings)]) -> Connect:
+    """For work that outlives the request's handler, such as a streamed answer."""
+    return lambda: connect(
+        settings.database_url,
+        settings.db_connect_timeout_seconds,
+        settings.db_statement_timeout_ms,
+    )
 
 
 def get_connection(
@@ -240,6 +282,10 @@ def get_sessions(
     return SessionStore(conn)
 
 
+def get_store() -> Callable[[psycopg.Connection], SessionStore]:
+    return SessionStore
+
+
 @lru_cache
 def _commit() -> str:
     try:
@@ -270,7 +316,7 @@ PROMPT_HASHES = {
 
 def _config(settings: Settings) -> dict[str, object]:
     return {
-        "commit": _commit(),
+        "commit": settings.commit or _commit(),
         "llm_model": settings.llm_model,
         "fallback_model": settings.fallback_model,
         "agent_model": settings.agent_model,
@@ -321,20 +367,71 @@ def _finish(record: RequestRecord, trace: Trace, usage: Usage) -> None:
     )
 
 
-@app.post("/query")
-def query(
-    request: QueryRequest,
-    # First, so that a bad key is refused before anything else is touched.
-    principal: Annotated[Principal, Depends(get_principal)],
-    _slot: Annotated[None, Depends(get_slot)],
+@dataclass(frozen=True)
+class Deps:
+    """What answering a question needs, apart from a database connection."""
+
+    settings: Settings
+    retriever: Retriever
+    client: anthropic.Anthropic
+    breakers: Breakers
+    recorder: Recorder
+
+
+def get_deps(
     settings: Annotated[Settings, Depends(get_settings)],
-    conn: Annotated[psycopg.Connection, Depends(get_connection)],
     retriever: Annotated[Retriever, Depends(get_retriever)],
     client: Annotated[anthropic.Anthropic, Depends(get_client)],
     breakers: Annotated[Breakers, Depends(get_breakers)],
-    sessions: Annotated[SessionStore, Depends(get_sessions)],
     recorder: Annotated[Recorder, Depends(get_recorder)],
+) -> Deps:
+    return Deps(settings, retriever, client, breakers, recorder)
+
+
+def _load_session(sessions: SessionStore, session_id: UUID | None, principal: Principal) -> Session:
+    if session_id is None:
+        return Session()
+    session = sessions.load(session_id, principal.id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="unknown session")
+    return session
+
+
+def _response(reply: Reply, usage: Usage, session_id: UUID, identifier: UUID) -> QueryResponse:
+    hits = {hit.chunk_id: hit for hit in reply.hits}
+    citations = [
+        CitationOut(
+            title=c.title,
+            url=c.url,
+            chunk_id=c.chunk_id,
+            cited_text=c.cited_text,
+            chunk_text=redact(hits[c.chunk_id].content, record=False) if c.chunk_id in hits else "",
+            last_updated=hits[c.chunk_id].last_updated if c.chunk_id in hits else None,
+        )
+        for c in reply.citations
+    ]
+    return QueryResponse(
+        answer=reply.text,
+        citations=citations,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        abstained=reply.abstained,
+        session_id=session_id,
+        confidence=reply.confidence,
+        degraded=reply.degraded,
+        request_id=identifier,
+    )
+
+
+def answer_question(
+    request: QueryRequest,
+    principal: Principal,
+    deps: Deps,
+    conn: psycopg.Connection,
+    sessions: SessionStore,
+    on_event: OnEvent | None = None,
 ) -> QueryResponse:
+    """Answer, save the turn and leave a trace, whether it succeeds or not."""
     identifier = UUID(request_id() or str(uuid4()))
     record = RequestRecord(
         identifier,
@@ -342,21 +439,15 @@ def query(
         request.mode,
         redact(request.question, record=False),
         session_id=request.session_id,
-        config=_config(settings),
+        config=_config(deps.settings),
     )
     usage = Usage()
     with tracing() as trace:
         try:
-            session = Session()
-            if request.session_id:
-                found = sessions.load(request.session_id, principal.id)
-                if found is None:
-                    raise HTTPException(status_code=404, detail="unknown session")
-                session = found
-
+            session = _load_session(sessions, request.session_id, principal)
             try:
                 reply = respond(
-                    Services(settings, client, retriever, breakers),
+                    Services(deps.settings, deps.client, deps.retriever, deps.breakers),
                     conn,
                     request.question,
                     principal.visibility,
@@ -365,6 +456,7 @@ def query(
                     request.mode,
                     request.top_k,
                     usage,
+                    on_event,
                 )
             except (anthropic.APIError, GenerationError) as error:
                 logger.error("answer generation failed", exc_info=True)
@@ -373,7 +465,7 @@ def query(
             record.degraded = reply.degraded
 
             # Saved only now, so that a failed request leaves no half turn behind.
-            record.session_id = sessions.save(
+            session_id = sessions.save(
                 request.session_id,
                 reply.session,
                 reply.question,
@@ -382,6 +474,7 @@ def query(
                 [hit.chunk_id for hit in reply.hits],
                 principal.id,
             )
+            record.session_id = session_id
             record.status = 200
         except HTTPException as error:
             record.status = error.status_code
@@ -391,19 +484,83 @@ def query(
             raise
         finally:
             _finish(record, trace, usage)
-            recorder.save(record)
+            deps.recorder.save(record)
+    return _response(reply, usage, session_id, identifier)
 
-    return QueryResponse(
-        answer=reply.text,
-        citations=[CitationOut.model_validate(c, from_attributes=True) for c in reply.citations],
-        input_tokens=usage.input_tokens,
-        output_tokens=usage.output_tokens,
-        abstained=reply.abstained,
-        session_id=record.session_id,
-        confidence=reply.confidence,
-        degraded=reply.degraded,
-        request_id=identifier,
+
+@app.post("/query")
+def query(
+    request: QueryRequest,
+    # First, so that a bad key is refused before anything else is touched.
+    principal: Annotated[Principal, Depends(get_principal)],
+    _slot: Annotated[None, Depends(get_slot)],
+    conn: Annotated[psycopg.Connection, Depends(get_connection)],
+    budget: Annotated[Callable[[psycopg.Connection], None], Depends(get_budget)],
+    deps: Annotated[Deps, Depends(get_deps)],
+    sessions: Annotated[SessionStore, Depends(get_sessions)],
+) -> QueryResponse:
+    budget(conn)
+    return answer_question(request, principal, deps, conn, sessions)
+
+
+def _line(event: dict[str, Any]) -> str:
+    return json.dumps(event) + "\n"
+
+
+@app.post("/query/stream")
+def query_stream(
+    request: QueryRequest,
+    principal: Annotated[Principal, Depends(get_principal)],
+    limits: Annotated[Limits, Depends(get_limits)],
+    budget: Annotated[Callable[[psycopg.Connection], None], Depends(get_budget)],
+    connector: Annotated[Connect, Depends(get_connector)],
+    deps: Annotated[Deps, Depends(get_deps)],
+    make_sessions: Annotated[Callable[[psycopg.Connection], SessionStore], Depends(get_store)],
+) -> StreamingResponse:
+    """One JSON object per line: `status`, `token` and `reset` events, then `final` with the
+    checked response, or `error`. The tokens are unchecked apart from redaction, so a client
+    must replace them with the final answer."""
+    # Refusals that have a status code are made before the stream starts.
+    with connector() as conn:
+        budget(conn)
+        _load_session(make_sessions(conn), request.session_id, principal)
+    if not limits.slots.acquire(blocking=False):
+        raise _too_many(1)
+
+    events: Queue[Any] = Queue()
+
+    def work() -> None:
+        try:
+            with connector() as conn:
+                response = answer_question(
+                    request, principal, deps, conn, make_sessions(conn), events.put
+                )
+            events.put({"type": "final", "response": response.model_dump(mode="json")})
+        except HTTPException as error:
+            events.put({"type": "error", "status": error.status_code, "detail": error.detail})
+        except psycopg.OperationalError:
+            logger.error("database unavailable", exc_info=True)
+            events.put({"type": "error", "status": 503, "detail": UNAVAILABLE})
+        except Exception:
+            logger.error("streaming failed", exc_info=True)
+            events.put({"type": "error", "status": 500, "detail": "something went wrong"})
+        finally:
+            limits.slots.release()
+            events.put(None)
+
+    # A thread of its own, so that a client that leaves does not lose the turn or the trace.
+    Thread(target=copy_context().run, args=(work,), daemon=True).start()
+    return StreamingResponse(
+        (_line(e) for e in iter(events.get, None)), media_type="application/x-ndjson"
     )
+
+
+@app.get("/health")
+def health(
+    conn: Annotated[psycopg.Connection, Depends(get_connection)],
+) -> dict[str, str]:
+    conn.execute("SELECT 1")
+    return {"status": "ok"}
 
 
 @app.post("/feedback", status_code=204)

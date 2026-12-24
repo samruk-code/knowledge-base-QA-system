@@ -67,3 +67,11 @@ jobs:
       # The attacks that need no model: internal documents and personal data must not get out.
       - name: Leak check
         run: uv run python -m kbqa.evals redteam --retrieval-only
+
+  # Built but not pushed: there is no host to deploy to yet.
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the container image
+        run: docker build -t kbqa .

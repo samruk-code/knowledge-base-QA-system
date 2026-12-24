@@ -1,9 +1,11 @@
+import contextlib
 from collections.abc import Iterator
 from datetime import date
 from uuid import UUID
 
 import psycopg
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
@@ -64,6 +66,9 @@ def client() -> Iterator[TestClient]:
     limits = Limits(1000, 2, 4)
     api.app.dependency_overrides = {
         api.get_recorder: lambda: recorder,
+        api.get_budget: lambda: lambda conn: None,
+        api.get_connector: lambda: lambda: contextlib.nullcontext(None),
+        api.get_store: lambda: lambda conn: sessions,
         api.get_limits: lambda: limits,
         get_settings: lambda: Settings.model_construct(),
         api.get_sessions: lambda: sessions,
@@ -228,3 +233,27 @@ def test_a_trace_that_cannot_be_saved_does_not_fail_the_request(client: TestClie
     api.app.dependency_overrides[api.get_recorder] = lambda: api.Recorder(settings)
 
     assert client.post("/query", json={"question": "Hi?"}).status_code == 200
+
+
+def test_the_daily_limit_refuses_questions(client: TestClient) -> None:
+    def spent(conn: object) -> None:
+        raise HTTPException(429, api.DAILY_LIMIT)
+
+    api.app.dependency_overrides[api.get_budget] = lambda: spent
+
+    for path in ("/query", "/query/stream"):
+        assert client.post(path, json={"question": "Hi?"}).status_code == 429
+
+
+def test_only_a_trusted_front_end_can_name_the_visitor(client: TestClient) -> None:
+    settings = Settings.model_construct(proxy_secret=SecretStr("front"))
+    api.app.dependency_overrides[get_settings] = lambda: settings
+    limits = Limits(1, 2, 4)
+    api.app.dependency_overrides[api.get_limits] = lambda: limits
+
+    def ask(address: str, secret: str) -> int:
+        headers = {"X-Client-Address": address, "X-Proxy-Secret": secret}
+        return client.post("/query", json={"question": "Hi?"}, headers=headers).status_code
+
+    assert [ask("1.1.1.1", "front"), ask("2.2.2.2", "front")] == [200, 200]
+    assert [ask("3.3.3.3", "guess"), ask("4.4.4.4", "guess")] == [200, 429]

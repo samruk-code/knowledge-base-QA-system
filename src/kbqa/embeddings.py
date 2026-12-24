@@ -23,7 +23,12 @@ class LocalEmbedder:
     def __init__(self, model: str, batch_size: int = 8) -> None:
         self.model = model
         self._batch_size = batch_size  # small enough for a laptop with 8 GB of memory
-        self._model = SentenceTransformer(model)
+        # From the cache if it is there: asking the Hub first is slow, and hangs for minutes
+        # on a bad network.
+        try:
+            self._model = SentenceTransformer(model, local_files_only=True)
+        except OSError:
+            self._model = SentenceTransformer(model)  # the first run downloads it
         self._lock = Lock()  # API requests run in threads and share this model
 
     def embed(self, texts: list[str], input_type: InputType) -> list[list[float]]:

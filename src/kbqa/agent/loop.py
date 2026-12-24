@@ -3,6 +3,7 @@
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -182,6 +183,7 @@ def run_agent(
     question: str,
     visibility: list[str],
     filters: Filters = NO_FILTERS,
+    on_step: Callable[[str], None] | None = None,  # told the name of each tool as it runs
 ) -> AgentResult:
     started = time.monotonic()
     usage = Usage()
@@ -195,6 +197,8 @@ def run_agent(
         steps.append(step)
         name = "tool_call" if tool not in ("rewrite", "stop", FINAL_TOOL) else "agent_step"
         event(name, tool=tool, **details)
+        if on_step:
+            on_step(tool)
         logger.info("agent step %s", redact(json.dumps(step, default=str)))
 
     prompt = question

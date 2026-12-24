@@ -1,7 +1,6 @@
 # ADR 0004: Evaluation harness
 
 - **Status:** Accepted
-- **Date:** 2026-12-24
 
 ## Context
 

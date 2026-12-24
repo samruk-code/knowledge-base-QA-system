@@ -1,7 +1,6 @@
 # ADR 0005: Conversation, grounding and abstention
 
 - **Status:** Accepted (answer metrics not yet measured)
-- **Date:** 2026-12-24
 
 ## Decision
 
