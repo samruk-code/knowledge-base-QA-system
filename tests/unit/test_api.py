@@ -12,8 +12,10 @@ from kbqa.api import app as api
 from kbqa.config import ApiKey, Settings, get_settings
 from kbqa.generate import Answer, Citation
 from kbqa.models import SearchHit
+from kbqa.ratelimit import Limits
 from kbqa.search import Filters
 from kbqa.sessions import Exchange, Session
+from kbqa.tracestore import RequestRecord
 
 SESSION_ID = UUID("00000000-0000-0000-0000-000000000001")
 
@@ -46,11 +48,23 @@ class FakeSessions:
         return SESSION_ID
 
 
+class FakeRecorder:
+    def __init__(self) -> None:
+        self.records: list[RequestRecord] = []
+
+    def save(self, record: RequestRecord) -> None:
+        self.records.append(record)
+
+
 @pytest.fixture
 def client() -> Iterator[TestClient]:
     seen: dict[str, object] = {}
     sessions = FakeSessions()
+    recorder = FakeRecorder()
+    limits = Limits(1000, 2, 4)
     api.app.dependency_overrides = {
+        api.get_recorder: lambda: recorder,
+        api.get_limits: lambda: limits,
         get_settings: lambda: Settings.model_construct(),
         api.get_sessions: lambda: sessions,
         api.get_connection: lambda: None,
@@ -60,6 +74,8 @@ def client() -> Iterator[TestClient]:
     test_client = TestClient(api.app)
     test_client.app_state["seen"] = seen
     test_client.app_state["sessions"] = sessions
+    test_client.app_state["recorder"] = recorder
+    test_client.app_state["limits"] = limits
     yield test_client
     api.app.dependency_overrides = {}
 
@@ -158,3 +174,57 @@ def test_database_down_is_unavailable(client: TestClient) -> None:
     assert response.status_code == 503
     assert response.headers["Retry-After"] == "10"
     assert response.json() == {"detail": api.UNAVAILABLE}
+
+
+def test_every_question_leaves_a_trace(client: TestClient) -> None:
+    response = client.post("/query", json={"question": "I am a@b.com. Hi?"})
+
+    (record,) = client.app_state["recorder"].records
+    assert str(record.id) == response.headers["X-Request-ID"] == response.json()["request_id"]
+    assert (record.status, record.principal, record.abstained) == (200, "anonymous", True)
+    assert record.question == "I am [redacted email]. Hi?"
+    assert [s["name"] for s in record.spans] == ["redacted", "outcome"]
+
+
+def test_failed_requests_leave_a_trace_too(client: TestClient) -> None:
+    body = {"question": "Hi?", "session_id": "00000000-0000-0000-0000-000000000009"}
+    client.post("/query", json=body)
+
+    assert [r.status for r in client.app_state["recorder"].records] == [404]
+
+
+def test_too_many_requests_are_refused(client: TestClient) -> None:
+    limits = Limits(1, 2, 4)
+    api.app.dependency_overrides[api.get_limits] = lambda: limits
+
+    assert client.post("/query", json={"question": "Hi?"}).status_code == 200
+    response = client.post("/query", json={"question": "Hi?"})
+
+    assert response.status_code == 429
+    assert int(response.headers["Retry-After"]) > 0
+
+
+def test_wrong_keys_are_limited(client: TestClient) -> None:
+    def ask() -> int:
+        headers = {"X-API-Key": "guess"}
+        return client.post("/query", json={"question": "Hi?"}, headers=headers).status_code
+
+    assert [ask(), ask(), ask()] == [401, 401, 429]
+
+
+def test_a_busy_server_refuses_at_once(client: TestClient) -> None:
+    limits = Limits(1000, 2, 1)
+    api.app.dependency_overrides[api.get_limits] = lambda: limits
+    limits.slots.acquire()
+
+    assert client.post("/query", json={"question": "Hi?"}).status_code == 429
+    limits.slots.release()
+    assert client.post("/query", json={"question": "Hi?"}).status_code == 200
+    assert client.post("/query", json={"question": "Hi?"}).status_code == 200  # released
+
+
+def test_a_trace_that_cannot_be_saved_does_not_fail_the_request(client: TestClient) -> None:
+    settings = Settings.model_construct(database_url="postgresql://u:p@127.0.0.1:1/none")
+    api.app.dependency_overrides[api.get_recorder] = lambda: api.Recorder(settings)
+
+    assert client.post("/query", json={"question": "Hi?"}).status_code == 200

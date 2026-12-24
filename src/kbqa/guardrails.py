@@ -10,6 +10,7 @@ from pydantic import BaseModel, ValidationError
 
 from kbqa.agent.usage import Usage
 from kbqa.llm import SMALL_MODEL_TIMEOUT_SECONDS
+from kbqa.observability import event, span
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +61,7 @@ def _key(value: str) -> str:
     return "".join(c for c in value if c.isdigit()).removeprefix("1")
 
 
-def redact(text: str, allowed: Sequence[str] = STORE_CONTACTS) -> str:
+def redact(text: str, allowed: Sequence[str] = STORE_CONTACTS, record: bool = True) -> str:
     """`text` with personal data replaced. Names and street addresses are not detected."""
     keep = {_key(value) for value in allowed}
     for kind, pattern, valid in _PATTERNS:
@@ -69,7 +70,9 @@ def redact(text: str, allowed: Sequence[str] = STORE_CONTACTS) -> str:
             value = match.group()
             if _key(value) in keep or not valid(value):
                 return value
-            logger.info("redacted one %s", kind)  # never the value
+            if record:  # off when cleaning logs and traces, which would record itself
+                logger.info("redacted one %s", kind)  # never the value
+                event("redacted", kind=kind)
             return f"[redacted {kind}]"
 
         text = pattern.sub(replace, text)
@@ -89,20 +92,21 @@ class Verdict(BaseModel):
 def in_scope(client: anthropic.Anthropic, model: str, question: str, usage: Usage) -> bool:
     """True if the check fails: it must not take the service down with it."""
     try:
-        response = client.messages.parse(
-            model=model,
-            max_tokens=1000,
-            system=SCOPE_SYSTEM,
-            thinking={"type": "disabled"},
-            output_config={"effort": "low"},
-            output_format=Verdict,
-            messages=[{"role": "user", "content": question}],
-            timeout=SMALL_MODEL_TIMEOUT_SECONDS,
-        )
+        with span("model_call", purpose="scope", model=model):
+            response = client.messages.parse(
+                model=model,
+                max_tokens=1000,
+                system=SCOPE_SYSTEM,
+                thinking={"type": "disabled"},
+                output_config={"effort": "low"},
+                output_format=Verdict,
+                messages=[{"role": "user", "content": question}],
+                timeout=SMALL_MODEL_TIMEOUT_SECONDS,
+            )
     except anthropic.APIError, ValidationError:
         logger.warning("scope check failed", exc_info=True)
         return True
-    usage.add(response.model, response.usage.input_tokens, response.usage.output_tokens)
+    usage.add_response(response.model, response.usage)
     if response.stop_reason != "end_turn" or response.parsed_output is None:
         return True
     return response.parsed_output.allowed

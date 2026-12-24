@@ -126,6 +126,19 @@ the corpus are hidden from everyone else.
 When something fails, the response says so in `degraded`
 ([ADR 0006](docs/decisions/0006-guardrails-and-reliability.md)).
 
+Every response has a `request_id`, also sent as the `X-Request-ID` header.
+
+```bash
+uv run python -m kbqa.trace <request_id>    # why it was answered that way
+uv run python -m kbqa.report --since 24h    # latency, cost, guardrail rates, feedback
+uv run python scripts/purge.py              # delete traces older than 30 days; run daily
+curl -s localhost:8000/feedback -H 'content-type: application/json' \
+  -d '{"request_id": "<request_id>", "rating": "up"}'
+```
+
+Questions are limited per key or address and capped in cost
+([ADR 0007](docs/decisions/0007-observability-and-cost.md)).
+
 The `ant` CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
 
 ```bash

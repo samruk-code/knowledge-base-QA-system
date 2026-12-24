@@ -13,9 +13,11 @@ from kbqa.config import Settings
 from kbqa.generate import NO_ANSWER, Citation
 from kbqa.llm import Breakers
 from kbqa.models import SearchHit
+from kbqa.observability import tracing
 from kbqa.retrieval import KEYWORD_ONLY, UNRANKED, Retriever
 from kbqa.service import (
     AGENT_FALLBACK,
+    COST_CAP,
     FALLBACK_MODEL,
     NO_GENERATION,
     UNAVAILABLE,
@@ -216,3 +218,29 @@ def test_a_database_error_is_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(retrieval, "bm25_search", down)
     with pytest.raises(psycopg.OperationalError):
         Retriever(Failing(), "bm25").retrieve(CONN, "q", ["public"])
+
+
+def test_the_cost_cap_stops_model_calls() -> None:
+    messages = FakeMessages()
+    settings = SETTINGS.model_copy(update={"max_request_cost_usd": 0.0})
+
+    reply = respond(services(messages, settings=settings), CONN, "Returns?", ["public"])
+
+    assert messages.called == []
+    assert (reply.text, reply.degraded) == (UNAVAILABLE, [COST_CAP, NO_GENERATION])
+
+
+def test_a_trace_says_why_the_fallback_answered() -> None:
+    settings = SETTINGS.model_copy(update={"llm_model": "claude-haiku-5-5"})
+    messages = FakeMessages({"claude-haiku-5-5": timeout()})
+
+    with tracing() as trace:
+        respond(services(messages, settings=settings), CONN, "Returns?", ["public"])
+
+    calls = [s for s in trace.spans if s["name"] == "model_call"]
+    assert [(c["model"], c.get("error")) for c in calls] == [
+        ("claude-haiku-5-5", "APITimeoutError"),
+        ("backup", None),
+    ]
+    assert trace.spans[-1]["name"] == "outcome"
+    assert trace.spans[-1]["degraded"] == [FALLBACK_MODEL]

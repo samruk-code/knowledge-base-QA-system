@@ -9,6 +9,7 @@ import psycopg
 from kbqa.config import Settings
 from kbqa.embeddings import Embedder
 from kbqa.models import SearchHit, indexed_text
+from kbqa.observability import span
 from kbqa.rerank import LazyReranker, LocalReranker, Reranker
 from kbqa.search import NO_FILTERS, Filters, bm25_search, dense_search, reciprocal_rank_fusion
 
@@ -39,6 +40,27 @@ class Retriever:
     ) -> list[SearchHit]:
         """Falls back if a model fails, and says so in `degraded`. Database errors are raised."""
         degraded = [] if degraded is None else degraded
+        with span("retrieval", query=question, mode=self.mode) as data:
+            hits = self._retrieve(conn, question, visibility, top_k, filters, degraded)
+            data["chunks"] = [
+                {
+                    "chunk_id": h.chunk_id,
+                    "source": f"{h.source_path}#{h.chunk_index}",
+                    "score": round(h.score, 4),
+                }
+                for h in hits
+            ]
+        return hits
+
+    def _retrieve(
+        self,
+        conn: psycopg.Connection,
+        question: str,
+        visibility: list[str],
+        top_k: int,
+        filters: Filters,
+        degraded: list[str],
+    ) -> list[SearchHit]:
         depth = max(self.candidates, top_k)
         rankings = []
         vector = None

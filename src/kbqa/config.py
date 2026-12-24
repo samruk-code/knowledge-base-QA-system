@@ -47,6 +47,13 @@ class Settings(BaseSettings):
     db_statement_timeout_ms: int = 5000
     scope_check: bool = False  # an extra small-model call per question; unmeasured
 
+    max_request_cost_usd: float = 0.05  # checked before each model call
+    rate_limit_per_minute: int = 30  # per principal, or per address without a key; 0 is off
+    auth_failures_per_minute: int = 10  # wrong keys per address
+    max_concurrent_requests: int = 4  # the local models are shared, so more would only queue
+    trace_retention_days: int = 30
+    prompt_caching: bool = True  # on the agent loop
+
     @field_validator("api_keys")
     @classmethod
     def _reserved_name(cls, keys: dict[str, ApiKey]) -> dict[str, ApiKey]:

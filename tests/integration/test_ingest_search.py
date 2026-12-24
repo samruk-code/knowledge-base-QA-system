@@ -1,5 +1,5 @@
 from collections.abc import Iterator
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -11,9 +11,12 @@ from kbqa.config import get_settings
 from kbqa.db import apply_schema, connect
 from kbqa.embeddings import InputType
 from kbqa.ingest import ingest_directory
+from kbqa.report import report
 from kbqa.search import NO_FILTERS, Filters, bm25_search, document_chunks
 from kbqa.search import dense_search as search
 from kbqa.sessions import Session, SessionStore
+from kbqa.trace import render
+from kbqa.tracestore import RequestRecord, TraceStore
 
 
 class FakeEmbedder:
@@ -155,3 +158,46 @@ def test_slow_queries_are_cancelled() -> None:
         pytest.raises(psycopg.OperationalError),
     ):
         conn.execute("SELECT pg_sleep(1)")
+
+
+def test_traces_feedback_report_and_purge(conn: psycopg.Connection) -> None:
+    store = TraceStore(conn)
+    record = RequestRecord(
+        uuid4(),
+        "ann",
+        "pipeline",
+        "q",
+        status=200,
+        latency_ms=120,
+        abstained=False,
+        degraded=["fallback_model"],
+        config={"commit": "abc"},
+        spans=[
+            {"name": "model_call", "purpose": "answer", "at": 0.1, "seconds": 0.5},
+            {"name": "tool_call", "tool": "search_documents", "at": 0.7},
+            {"name": "outcome", "at": 0.9, "text": "mail a@b.com"},
+        ],
+    )
+    store.save(record)
+
+    loaded = store.load(record.id)
+    assert loaded is not None
+    assert loaded["spans"][-1]["text"] == "mail [redacted email]"
+    assert "model_call" in render(loaded)
+
+    assert not store.add_feedback(record.id, "bob", "up", None)
+    assert not store.add_feedback(uuid4(), "ann", "up", None)
+    assert store.add_feedback(record.id, "ann", "up", None)
+    assert store.add_feedback(record.id, "ann", "down", "call (415) 555-2671")
+    assert conn.execute("SELECT rating, comment FROM feedback").fetchall() == [
+        ("down", "call [redacted phone number]")
+    ]
+
+    text = report(conn, timedelta(hours=1))
+    for expected in ("pipeline", "model_call answer", "fallback_model", "search_documents", "down"):
+        assert expected in text
+
+    assert store.purge(30) == 0
+    conn.execute("UPDATE requests SET created_at = now() - interval '31 days'")
+    assert store.purge(30) == 1
+    assert conn.execute("SELECT count(*) FROM feedback").fetchone() == (0,)

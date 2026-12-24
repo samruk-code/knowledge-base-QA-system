@@ -1,37 +1,66 @@
 """HTTP API."""
 
+import hashlib
 import logging
+import subprocess
 from collections.abc import Iterator
 from datetime import date
 from functools import lru_cache
+from pathlib import Path
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import anthropic
 import psycopg
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from kbqa.auth import Principal, authenticate
+from kbqa.agent.loop import REWRITE_SYSTEM
+from kbqa.agent.loop import SYSTEM as AGENT_SYSTEM
+from kbqa.agent.usage import Usage
+from kbqa.auth import ANONYMOUS, Principal, authenticate
+from kbqa.condense import CONDENSE_SYSTEM, SUMMARY_SYSTEM
 from kbqa.config import Settings, get_settings
 from kbqa.db import connect
 from kbqa.embeddings import Embedder, LazyEmbedder, LocalEmbedder
-from kbqa.generate import GenerationError
-from kbqa.guardrails import has_control_characters
+from kbqa.generate import SYSTEM, GenerationError
+from kbqa.guardrails import SCOPE_SYSTEM, has_control_characters, redact
 from kbqa.llm import Breakers, make_client
+from kbqa.observability import JsonFormatter, RequestId, Trace, request_id, tracing
+from kbqa.pricing import PRICES
+from kbqa.ratelimit import Limits
 from kbqa.retrieval import Retriever, make_retriever
 from kbqa.search import Filters
 from kbqa.service import Services, respond
 from kbqa.sessions import Session, SessionStore
+from kbqa.tracestore import Rating, RequestRecord, TraceStore
 
 MAX_BODY_BYTES = 16_000  # far above the longest valid request
 UNAVAILABLE = "I'm having trouble searching right now, please try again."
 
+_handler = logging.StreamHandler()
+_handler.setFormatter(JsonFormatter(lambda text: redact(text, record=False)))
+logging.basicConfig(handlers=[_handler])
 logger = logging.getLogger("kbqa")
 logger.setLevel(get_settings().log_level)
-logging.basicConfig()
+
+
+def _check_prices(settings: Settings) -> None:
+    """A model without a price could not be held to the cost cap."""
+    models = (
+        settings.llm_model,
+        settings.fallback_model,
+        settings.agent_model,
+        settings.small_model,
+    )
+    unpriced = sorted({m for m in models if m and m not in PRICES})
+    if unpriced:
+        raise ValueError(f"add a price to kbqa/pricing.py for: {', '.join(unpriced)}")
+
+
+_check_prices(get_settings())
 
 
 class LimitBody:
@@ -63,6 +92,7 @@ class LimitBody:
 
 app = FastAPI(title="Knowledge Base Q&A")
 app.add_middleware(LimitBody, limit=MAX_BODY_BYTES)
+app.add_middleware(RequestId)  # added last, so it runs first
 
 
 @app.exception_handler(psycopg.OperationalError)
@@ -107,16 +137,68 @@ class QueryResponse(BaseModel):
     session_id: UUID
     confidence: Literal["high", "medium", "low"] | None = None  # agent mode only
     degraded: list[str] = []  # empty for a normal answer
+    request_id: UUID  # for feedback, and to find the trace
+
+
+class FeedbackRequest(BaseModel):
+    request_id: UUID
+    rating: Rating
+    comment: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("comment")
+    @classmethod
+    def _readable(cls, comment: str | None) -> str | None:
+        if comment and has_control_characters(comment):
+            raise ValueError("the comment has control characters")
+        return comment
+
+
+@lru_cache
+def get_limits() -> Limits:
+    settings = get_settings()
+    return Limits(
+        settings.rate_limit_per_minute,
+        settings.auth_failures_per_minute,
+        settings.max_concurrent_requests,
+    )
+
+
+def _address(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _too_many(wait: int) -> HTTPException:
+    return HTTPException(429, "too many requests", headers={"Retry-After": str(wait)})
 
 
 def get_principal(
+    request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
+    limits: Annotated[Limits, Depends(get_limits)],
     x_api_key: Annotated[str | None, Header()] = None,
 ) -> Principal:
+    """Who is asking, if they have not asked too often."""
+    address = _address(request)
+    if x_api_key is not None and (wait := limits.auth_failures.wait(address, take=False)):
+        raise _too_many(wait)  # even a right key, or guessing could go on
     principal = authenticate(x_api_key, settings.api_keys)
     if principal is None:
+        limits.auth_failures.wait(address)
         raise HTTPException(status_code=401, detail="unknown API key")
+    key = f"{ANONYMOUS}:{address}" if principal.id == ANONYMOUS else principal.id
+    if wait := limits.requests.wait(key):
+        raise _too_many(wait)
     return principal
+
+
+def get_slot(limits: Annotated[Limits, Depends(get_limits)]) -> Iterator[None]:
+    """Refuse at once when busy, rather than queue behind the local models."""
+    if not limits.slots.acquire(blocking=False):
+        raise _too_many(1)
+    try:
+        yield
+    finally:
+        limits.slots.release()
 
 
 def get_connection(
@@ -158,57 +240,179 @@ def get_sessions(
     return SessionStore(conn)
 
 
+@lru_cache
+def _commit() -> str:
+    try:
+        result = subprocess.run(
+            ["git", "describe", "--always", "--dirty"],
+            cwd=Path(__file__).parent,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except OSError, subprocess.TimeoutExpired:
+        return ""
+    return result.stdout.strip()
+
+
+PROMPT_HASHES = {
+    name: hashlib.sha256(prompt.encode()).hexdigest()[:12]
+    for name, prompt in (
+        ("answer", SYSTEM),
+        ("agent", AGENT_SYSTEM),
+        ("agent_rewrite", REWRITE_SYSTEM),
+        ("condense", CONDENSE_SYSTEM),
+        ("summary", SUMMARY_SYSTEM),
+        ("scope", SCOPE_SYSTEM),
+    )
+}
+
+
+def _config(settings: Settings) -> dict[str, object]:
+    return {
+        "commit": _commit(),
+        "llm_model": settings.llm_model,
+        "fallback_model": settings.fallback_model,
+        "agent_model": settings.agent_model,
+        "small_model": settings.small_model,
+        "embedding_model": settings.embedding_model,
+        "retrieval_mode": settings.retrieval_mode,
+        "scope_check": settings.scope_check,
+        "prompts": PROMPT_HASHES,
+    }
+
+
+class Recorder:
+    """Writes traces on its own connection, so that a failed request still leaves one."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    def save(self, record: RequestRecord) -> None:
+        """Never raises: a lost trace must not lose the answer."""
+        try:
+            with connect(
+                self.settings.database_url,
+                self.settings.db_connect_timeout_seconds,
+                self.settings.db_statement_timeout_ms,
+            ) as conn:
+                TraceStore(conn).save(record)
+        except Exception:
+            logger.error("could not save the trace", exc_info=True)
+
+
+def get_recorder(settings: Annotated[Settings, Depends(get_settings)]) -> Recorder:
+    return Recorder(settings)
+
+
+def _finish(record: RequestRecord, trace: Trace, usage: Usage) -> None:
+    record.latency_ms = round(trace.elapsed() * 1000)
+    record.input_tokens, record.output_tokens = usage.input_tokens, usage.output_tokens
+    record.cache_read_tokens, record.cost_usd = usage.cache_read_tokens, usage.cost_usd
+    record.spans = trace.spans
+    record.iterations = sum(s.get("purpose") == "agent" for s in trace.spans)
+    record.tool_calls = sum(s["name"] == "tool_call" for s in trace.spans)
+    logger.info(
+        "request status=%s latency_ms=%s cost_usd=%.6f degraded=%s",
+        record.status,
+        record.latency_ms,
+        record.cost_usd,
+        record.degraded,
+    )
+
+
 @app.post("/query")
 def query(
     request: QueryRequest,
     # First, so that a bad key is refused before anything else is touched.
     principal: Annotated[Principal, Depends(get_principal)],
+    _slot: Annotated[None, Depends(get_slot)],
     settings: Annotated[Settings, Depends(get_settings)],
     conn: Annotated[psycopg.Connection, Depends(get_connection)],
     retriever: Annotated[Retriever, Depends(get_retriever)],
     client: Annotated[anthropic.Anthropic, Depends(get_client)],
     breakers: Annotated[Breakers, Depends(get_breakers)],
     sessions: Annotated[SessionStore, Depends(get_sessions)],
+    recorder: Annotated[Recorder, Depends(get_recorder)],
 ) -> QueryResponse:
-    session = Session()
-    if request.session_id:
-        found = sessions.load(request.session_id, principal.id)
-        if found is None:
-            raise HTTPException(status_code=404, detail="unknown session")
-        session = found
-
-    try:
-        reply = respond(
-            Services(settings, client, retriever, breakers),
-            conn,
-            request.question,
-            principal.visibility,
-            session,
-            Filters(request.doc_type, request.updated_after, request.updated_before),
-            request.mode,
-            request.top_k,
-        )
-    except (anthropic.APIError, GenerationError) as error:
-        logger.error("answer generation failed", exc_info=True)
-        raise HTTPException(status_code=502, detail="answer generation failed") from error
-
-    # Saved only now, so that a failed request leaves no half turn behind.
-    session_id = sessions.save(
-        request.session_id,
-        reply.session,
-        reply.question,
-        reply.standalone_question,
-        reply.text,
-        [hit.chunk_id for hit in reply.hits],
+    identifier = UUID(request_id() or str(uuid4()))
+    record = RequestRecord(
+        identifier,
         principal.id,
+        request.mode,
+        redact(request.question, record=False),
+        session_id=request.session_id,
+        config=_config(settings),
     )
+    usage = Usage()
+    with tracing() as trace:
+        try:
+            session = Session()
+            if request.session_id:
+                found = sessions.load(request.session_id, principal.id)
+                if found is None:
+                    raise HTTPException(status_code=404, detail="unknown session")
+                session = found
+
+            try:
+                reply = respond(
+                    Services(settings, client, retriever, breakers),
+                    conn,
+                    request.question,
+                    principal.visibility,
+                    session,
+                    Filters(request.doc_type, request.updated_after, request.updated_before),
+                    request.mode,
+                    request.top_k,
+                    usage,
+                )
+            except (anthropic.APIError, GenerationError) as error:
+                logger.error("answer generation failed", exc_info=True)
+                raise HTTPException(status_code=502, detail="answer generation failed") from error
+            record.answer, record.abstained = reply.text, reply.abstained
+            record.degraded = reply.degraded
+
+            # Saved only now, so that a failed request leaves no half turn behind.
+            record.session_id = sessions.save(
+                request.session_id,
+                reply.session,
+                reply.question,
+                reply.standalone_question,
+                reply.text,
+                [hit.chunk_id for hit in reply.hits],
+                principal.id,
+            )
+            record.status = 200
+        except HTTPException as error:
+            record.status = error.status_code
+            raise
+        except psycopg.OperationalError:
+            record.status = 503
+            raise
+        finally:
+            _finish(record, trace, usage)
+            recorder.save(record)
+
     return QueryResponse(
         answer=reply.text,
         citations=[CitationOut.model_validate(c, from_attributes=True) for c in reply.citations],
-        input_tokens=reply.usage.input_tokens,
-        output_tokens=reply.usage.output_tokens,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
         abstained=reply.abstained,
-        session_id=session_id,
+        session_id=record.session_id,
         confidence=reply.confidence,
         degraded=reply.degraded,
+        request_id=identifier,
     )
+
+
+@app.post("/feedback", status_code=204)
+def feedback(
+    request: FeedbackRequest,
+    principal: Annotated[Principal, Depends(get_principal)],
+    conn: Annotated[psycopg.Connection, Depends(get_connection)],
+) -> Response:
+    store = TraceStore(conn)
+    if not store.add_feedback(request.request_id, principal.id, request.rating, request.comment):
+        raise HTTPException(status_code=404, detail="unknown request")
+    return Response(status_code=204)

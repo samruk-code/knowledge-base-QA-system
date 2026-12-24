@@ -8,13 +8,14 @@ import anthropic
 import psycopg
 
 from kbqa.agent.loop import Confidence, make_agent, run_agent
-from kbqa.agent.usage import Usage
+from kbqa.agent.usage import Tokens, Usage
 from kbqa.condense import condense, trim
 from kbqa.config import Settings
 from kbqa.generate import Answer, Citation, generate
 from kbqa.guardrails import BLOCKED, in_scope, redact
 from kbqa.llm import Breakers, CircuitOpen, is_transient
 from kbqa.models import SearchHit
+from kbqa.observability import event
 from kbqa.retrieval import Retriever
 from kbqa.search import NO_FILTERS, Filters
 from kbqa.sessions import Session
@@ -26,6 +27,7 @@ Mode = Literal["pipeline", "agent"]
 # Values of `Reply.degraded`.
 FALLBACK_MODEL = "fallback_model"
 NO_GENERATION = "no_generation"
+COST_CAP = "cost_cap"
 AGENT_FALLBACK = "agent_fallback"
 
 UNAVAILABLE = (
@@ -65,6 +67,9 @@ def _generate(
     settings = services.settings
     if not hits:  # no call is made, so it says nothing about the model's health
         return generate(services.client, settings.llm_model, question, hits)
+    if usage.cost_usd >= settings.max_request_cost_usd:
+        degraded.append(COST_CAP)
+        return None
     models = dict.fromkeys(m for m in (settings.llm_model, settings.fallback_model) if m)
     for number, model in enumerate(models):
         try:
@@ -73,6 +78,7 @@ def _generate(
             )
         except CircuitOpen:
             logger.warning("circuit open for %s", model)
+            event("circuit_open", model=model)
             continue
         except anthropic.APIError as error:
             if not is_transient(error):
@@ -80,7 +86,7 @@ def _generate(
             logger.warning("%s failed", model, exc_info=True)
             continue
         if answer.model:
-            usage.add(answer.model, answer.input_tokens, answer.output_tokens)
+            usage.add(answer.model, Tokens(answer.input_tokens, answer.output_tokens))
         if number:
             degraded.append(FALLBACK_MODEL)
         return answer
@@ -96,19 +102,24 @@ def respond(
     filters: Filters = NO_FILTERS,
     mode: Mode = "pipeline",
     top_k: int = 5,
+    usage: Usage | None = None,
 ) -> Reply:
     """Raises `anthropic.APIError` for a request of ours that the API rejects,
     `GenerationError` if the model does not finish, and `psycopg.OperationalError` if the
     database is unavailable."""
     settings, client = services.settings, services.client
     session = session or Session()
-    usage = Usage()
+    usage = Usage() if usage is None else usage  # passed in to be kept if this fails
     degraded: list[str] = []
     # Before anything reads it, so that personal data is not searched, logged or stored.
     question = redact(question)
 
     standalone = question
-    if session.turns or session.summary:
+
+    def affordable() -> bool:
+        return usage.cost_usd < settings.max_request_cost_usd
+
+    if (session.turns or session.summary) and affordable():
         session = trim(
             client,
             settings.small_model,
@@ -120,6 +131,7 @@ def respond(
         standalone = condense(
             client, settings.small_model, session.history(), question, usage, session.summary
         )
+        event("standalone_question", question=standalone)
 
     def reply(
         text: str,
@@ -128,6 +140,13 @@ def respond(
         hits: list[SearchHit],
         confidence: Confidence | None = None,
     ) -> Reply:
+        event(
+            "outcome",
+            abstained=abstained,
+            degraded=degraded,
+            confidence=confidence,
+            cited=[c.chunk_id for c in citations],
+        )
         return Reply(
             question,
             standalone,
@@ -141,11 +160,18 @@ def respond(
             usage,
         )
 
-    if settings.scope_check and not in_scope(client, settings.small_model, standalone, usage):
+    if (
+        settings.scope_check
+        and affordable()
+        and not in_scope(client, settings.small_model, standalone, usage)
+    ):
+        event("blocked")
         return reply(BLOCKED, [], True, [])
 
     if mode == "agent":  # `top_k` is the agent's own choice there
         agent = make_agent(settings, client, services.retriever, services.breakers)
+        # What is left of the cap after rewriting and the scope check.
+        agent = replace(agent, cost_budget_usd=settings.max_request_cost_usd - usage.cost_usd)
         try:
             result = run_agent(agent, conn, standalone, visibility, filters)
         except CircuitOpen:
@@ -155,8 +181,7 @@ def respond(
                 raise
             logger.warning("the agent failed", exc_info=True)
         else:
-            for model, tokens in result.usage.by_model.items():
-                usage.add(model, *tokens)
+            usage.merge(result.usage)
             degraded += result.degraded
             if result.stop == "answered":
                 return reply(
@@ -166,6 +191,8 @@ def respond(
                     result.hits,
                     result.confidence,
                 )
+            if result.stop == "cost_budget":
+                degraded.append(COST_CAP)
         # A budget that ran out says nothing about what the knowledge base holds.
         degraded.append(AGENT_FALLBACK)
 

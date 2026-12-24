@@ -48,4 +48,35 @@ CREATE TABLE IF NOT EXISTS turns (
 );
 CREATE INDEX IF NOT EXISTS turns_session ON turns (session_id, id);
 
+-- Added in Phase 7: one row per question, with its trace. Purged by scripts/purge.py.
+CREATE TABLE IF NOT EXISTS requests (
+    id                uuid PRIMARY KEY, -- the X-Request-ID header
+    created_at        timestamptz NOT NULL DEFAULT now(),
+    principal         text NOT NULL,
+    session_id        uuid,
+    mode              text NOT NULL,
+    status            int NOT NULL,
+    question          text NOT NULL,
+    answer            text,
+    degraded          text[] NOT NULL,
+    abstained         boolean,
+    latency_ms        int NOT NULL,
+    input_tokens      int NOT NULL,
+    output_tokens     int NOT NULL,
+    cache_read_tokens int NOT NULL,
+    cost_usd          double precision NOT NULL,
+    iterations        int NOT NULL,
+    tool_calls        int NOT NULL,
+    config            jsonb NOT NULL,
+    spans             jsonb NOT NULL
+);
+CREATE INDEX IF NOT EXISTS requests_created ON requests (created_at);
+
+CREATE TABLE IF NOT EXISTS feedback (
+    request_id uuid PRIMARY KEY REFERENCES requests (id) ON DELETE CASCADE,
+    rating     text NOT NULL CHECK (rating IN ('up', 'down')),
+    comment    text,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
 -- No vector index: exact search is accurate and fast at this size.

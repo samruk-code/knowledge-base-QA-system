@@ -7,6 +7,7 @@ import anthropic
 from anthropic.types.beta import BetaSearchResultBlockParam
 
 from kbqa.models import SearchHit
+from kbqa.observability import event, span
 
 NO_ANSWER = "I don't know. The knowledge base does not contain enough information."
 
@@ -78,19 +79,26 @@ def generate(
     if not hits:
         return Answer(NO_ANSWER, [], 0, 0)
 
-    response = client.beta.messages.create(
-        model=model,
-        max_tokens=4000,  # includes thinking
-        system=SYSTEM,
-        output_config={"effort": "low"},
-        **fallback_options(model),
-        messages=[
-            {
-                "role": "user",
-                "content": [*map(_search_result, hits), {"type": "text", "text": question}],
-            }
-        ],
-    )
+    with span("model_call", purpose="answer", model=model) as call:
+        response = client.beta.messages.create(
+            model=model,
+            max_tokens=4000,  # includes thinking
+            system=SYSTEM,
+            output_config={"effort": "low"},
+            **fallback_options(model),
+            messages=[
+                {
+                    "role": "user",
+                    "content": [*map(_search_result, hits), {"type": "text", "text": question}],
+                }
+            ],
+        )
+        call.update(
+            served_by=response.model,
+            stop_reason=response.stop_reason,
+            input_tokens=response.usage.input_tokens,
+            output_tokens=response.usage.output_tokens,
+        )
     if response.stop_reason != "end_turn":
         raise GenerationError(f"model stopped with {response.stop_reason}")
 
@@ -111,6 +119,8 @@ def generate(
             )
 
     # A claim with no source is not shown to the customer.
+    if not citations and not is_refusal(text):
+        event("citation_problems", problems=["no valid citation"], withheld=text)
     if not citations or is_refusal(text):
         text, citations = NO_ANSWER, {}
 

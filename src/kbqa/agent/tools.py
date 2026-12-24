@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from kbqa.agent.usage import Usage
 from kbqa.llm import SMALL_MODEL_TIMEOUT_SECONDS
 from kbqa.models import SearchHit
+from kbqa.observability import span
 from kbqa.retrieval import Retriever
 from kbqa.search import NO_FILTERS, Filters, document_chunks
 
@@ -204,17 +205,18 @@ class Toolbox:
         ]
 
     def _scope(self, question: str) -> dict[str, object]:
-        response = self.client.messages.parse(
-            model=self.small_model,
-            max_tokens=1000,
-            system=SCOPE_SYSTEM,
-            thinking={"type": "disabled"},
-            output_config={"effort": "low"},
-            output_format=Scope,
-            messages=[{"role": "user", "content": question}],
-            timeout=SMALL_MODEL_TIMEOUT_SECONDS,
-        )
-        self.usage.add(response.model, response.usage.input_tokens, response.usage.output_tokens)
+        with span("model_call", purpose="scope_tool", model=self.small_model):
+            response = self.client.messages.parse(
+                model=self.small_model,
+                max_tokens=1000,
+                system=SCOPE_SYSTEM,
+                thinking={"type": "disabled"},
+                output_config={"effort": "low"},
+                output_format=Scope,
+                messages=[{"role": "user", "content": question}],
+                timeout=SMALL_MODEL_TIMEOUT_SECONDS,
+            )
+        self.usage.add_response(response.model, response.usage)
         if response.stop_reason != "end_turn" or response.parsed_output is None:
             raise ToolError("the scope check did not finish")
         return response.parsed_output.model_dump()

@@ -9,14 +9,15 @@ import anthropic
 import psycopg
 
 from kbqa.agent.loop import Agent, run_agent
-from kbqa.agent.usage import Usage
+from kbqa.agent.usage import Tokens, Usage
 from kbqa.condense import condense
 from kbqa.evals.dataset import Case
 from kbqa.evals.judge import JudgeError, judge
-from kbqa.evals.metrics import cost_usd, percentile, recall_at_k, reciprocal_rank
+from kbqa.evals.metrics import percentile, recall_at_k, reciprocal_rank
 from kbqa.generate import GenerationError, generate
 from kbqa.guardrails import BLOCKED, in_scope
 from kbqa.models import SearchHit
+from kbqa.pricing import cost_usd
 from kbqa.retrieval import Retriever
 
 RECALL_AT = (1, 3, 5, 10)
@@ -76,7 +77,10 @@ def run_case(
 
 def _cost(usage: Usage) -> float | None:
     """None if any model has no known price."""
-    costs = [cost_usd(model, *tokens) for model, tokens in usage.by_model.items()]
+    costs = [
+        cost_usd(model, t.input, t.output, t.cache_read, t.cache_write)
+        for model, t in usage.by_model.items()
+    ]
     known = [cost for cost in costs if cost is not None]
     return sum(known) if len(known) == len(costs) else None
 
@@ -120,7 +124,7 @@ def _answer(
         condense_seconds + result["retrieval_seconds"] + time.perf_counter() - started
     )
     if answer.model:  # empty when there were no hits and so no call
-        usage.add(answer.model, answer.input_tokens, answer.output_tokens)
+        usage.add(answer.model, Tokens(answer.input_tokens, answer.output_tokens))
     result.update(
         answer=answer.text,
         model=answer.model,
@@ -151,8 +155,7 @@ def _agent_case(
     except (anthropic.APIError, GenerationError) as error:
         result["error"] = f"generation: {error}"
         return result
-    for model, tokens in usage.by_model.items():
-        run.usage.add(model, *tokens)
+    run.usage.merge(usage)
     result.update(
         latency_seconds=time.perf_counter() - started,
         answer=run.text,
@@ -164,6 +167,7 @@ def _agent_case(
         steps=run.steps,
         input_tokens=run.usage.input_tokens,
         output_tokens=run.usage.output_tokens,
+        cache_read_tokens=run.usage.cache_read_tokens,
         cost_usd=_cost(run.usage),
         context_chars=sum(len(h.content) for h in run.hits),
     )
@@ -249,7 +253,8 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, float]:
         if seconds:
             summary[f"{name}_p50_s"] = percentile(seconds, 50)
             summary[f"{name}_p95_s"] = percentile(seconds, 95)
-    for key in ("input_tokens", "output_tokens", "cost_usd", "judge_cost_usd"):
+    keys = ("input_tokens", "output_tokens", "cache_read_tokens", "cost_usd", "judge_cost_usd")
+    for key in keys:
         summary[f"mean_{key}"] = _mean(results, key)
     if any("error" in r for r in results):
         summary["errors"] = sum("error" in r for r in results)

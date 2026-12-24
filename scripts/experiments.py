@@ -18,9 +18,9 @@ from kbqa.contextualize import Contextualizer
 from kbqa.db import apply_schema, connect
 from kbqa.embeddings import LocalEmbedder
 from kbqa.evals.dataset import load_cases
-from kbqa.evals.metrics import cost_usd
 from kbqa.evals.runner import run, summarize
 from kbqa.ingest import ingest_directory
+from kbqa.pricing import cost_usd
 from kbqa.rerank import LocalReranker
 from kbqa.retrieval import Mode, Retriever
 

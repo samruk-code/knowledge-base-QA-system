@@ -8,10 +8,11 @@ import pytest
 from kbqa.evals.dataset import Case, Evidence, load_cases
 from kbqa.evals.gate import make_baseline, regressions
 from kbqa.evals.judge import JudgeError, judge
-from kbqa.evals.metrics import cost_usd, percentile, recall_at_k, reciprocal_rank
+from kbqa.evals.metrics import percentile, recall_at_k, reciprocal_rank
 from kbqa.evals.review import agreement, make_sheet
 from kbqa.evals.runner import summarize
 from kbqa.models import SearchHit
+from kbqa.pricing import cost_usd
 
 ROOT = Path(__file__).parents[2]
 CASES = load_cases(ROOT / "data" / "eval" / "golden.jsonl")

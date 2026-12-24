@@ -8,7 +8,11 @@ from typing import Any, Literal
 
 import anthropic
 import psycopg
-from anthropic.types.beta import BetaMessageParam, BetaToolResultBlockParam
+from anthropic.types.beta import (
+    BetaMessageParam,
+    BetaTextBlockParam,
+    BetaToolResultBlockParam,
+)
 from pydantic import BaseModel, ValidationError
 
 from kbqa.agent.tools import (
@@ -31,6 +35,7 @@ from kbqa.generate import (
 from kbqa.guardrails import redact
 from kbqa.llm import SMALL_MODEL_TIMEOUT_SECONDS, Breakers, CircuitBreaker
 from kbqa.models import SearchHit
+from kbqa.observability import event, span
 from kbqa.retrieval import Retriever
 from kbqa.search import NO_FILTERS, Filters
 
@@ -54,7 +59,7 @@ simple question needs one query. Give at most four. Do not answer the question."
 
 LAST_TURN = f"This is your last turn. Call {FINAL_TOOL} now."
 
-Stop = Literal["answered", "max_iterations", "token_budget", "time_budget"]
+Stop = Literal["answered", "max_iterations", "token_budget", "time_budget", "cost_budget"]
 Confidence = Literal["high", "medium", "low"]
 
 
@@ -76,6 +81,8 @@ class Agent:
     llm_timeout_seconds: float = 20.0  # per attempt
     llm_max_retries: int = 1
     breaker: CircuitBreaker | None = None
+    cost_budget_usd: float = 0.05  # across all calls for one question
+    prompt_caching: bool = True
 
 
 @dataclass(frozen=True)
@@ -114,6 +121,8 @@ def make_agent(
         settings.llm_timeout_seconds,
         settings.llm_max_retries,
         breakers.get(settings.agent_model) if breakers else None,
+        settings.max_request_cost_usd,
+        settings.prompt_caching,
     )
 
 
@@ -147,20 +156,21 @@ def check_citations(
 def _rewrite(agent: Agent, question: str, usage: Usage) -> list[str]:
     """Search queries for the question. A failure only loses the hint."""
     try:
-        response = agent.client.messages.parse(
-            model=agent.small_model,
-            max_tokens=1000,
-            system=REWRITE_SYSTEM,
-            thinking={"type": "disabled"},
-            output_config={"effort": "low"},
-            output_format=Queries,
-            messages=[{"role": "user", "content": question}],
-            timeout=SMALL_MODEL_TIMEOUT_SECONDS,
-        )
+        with span("model_call", purpose="agent_rewrite", model=agent.small_model):
+            response = agent.client.messages.parse(
+                model=agent.small_model,
+                max_tokens=1000,
+                system=REWRITE_SYSTEM,
+                thinking={"type": "disabled"},
+                output_config={"effort": "low"},
+                output_format=Queries,
+                messages=[{"role": "user", "content": question}],
+                timeout=SMALL_MODEL_TIMEOUT_SECONDS,
+            )
     except anthropic.APIError, ValidationError:
         logger.warning("query rewriting failed", exc_info=True)
         return []
-    usage.add(response.model, response.usage.input_tokens, response.usage.output_tokens)
+    usage.add_response(response.model, response.usage)
     if response.stop_reason != "end_turn" or response.parsed_output is None:
         return []
     return response.parsed_output.queries[:4]
@@ -183,6 +193,8 @@ def run_agent(
     def log(tool: str, **details: Any) -> None:
         step = {"tool": tool, "seconds": round(time.monotonic() - started, 3), **details}
         steps.append(step)
+        name = "tool_call" if tool not in ("rewrite", "stop", FINAL_TOOL) else "agent_step"
+        event(name, tool=tool, **details)
         logger.info("agent step %s", redact(json.dumps(step, default=str)))
 
     prompt = question
@@ -194,6 +206,12 @@ def run_agent(
             prompt = f"{question}\n\nSuggested searches:\n{listed}"
     messages: list[BetaMessageParam] = [{"role": "user", "content": prompt}]
     tools = tool_params()
+    # The breakpoint covers the tools and this prompt, which every question shares. Caching the
+    # messages too would cost more: most questions take two turns, so the search results would
+    # be written to the cache and never read.
+    system: list[BetaTextBlockParam] = [{"type": "text", "text": SYSTEM}]
+    if agent.prompt_caching:
+        system[0]["cache_control"] = {"type": "ephemeral"}
 
     def finish(
         stop: Stop,
@@ -218,6 +236,8 @@ def run_agent(
     for iteration in range(1, agent.max_iterations + 1):
         if usage.input_tokens + usage.output_tokens >= agent.token_budget:
             return finish("token_budget", iteration - 1)
+        if usage.cost_usd >= agent.cost_budget_usd:
+            return finish("cost_budget", iteration - 1)
         remaining = agent.time_budget_seconds - (time.monotonic() - started)
         if remaining <= 0:
             return finish("time_budget", iteration - 1)
@@ -230,15 +250,23 @@ def run_agent(
             return client.beta.messages.create(
                 model=agent.model,
                 max_tokens=4000,  # includes thinking
-                system=SYSTEM,
+                system=system,
                 tools=tools,
                 output_config={"effort": "low"},
                 **fallback_options(agent.model),
                 messages=messages,
             )
 
-        response = agent.breaker.call(create) if agent.breaker else create()
-        usage.add(response.model, response.usage.input_tokens, response.usage.output_tokens)
+        with span("model_call", purpose="agent", model=agent.model) as call:
+            response = agent.breaker.call(create) if agent.breaker else create()
+            call.update(
+                served_by=response.model,
+                stop_reason=response.stop_reason,
+                input_tokens=response.usage.input_tokens,
+                output_tokens=response.usage.output_tokens,
+                cache_read_tokens=getattr(response.usage, "cache_read_input_tokens", 0) or 0,
+            )
+        usage.add_response(response.model, response.usage)
         if response.stop_reason not in ("tool_use", "end_turn"):
             raise GenerationError(f"model stopped with {response.stop_reason}")
         # Unchanged, so that thinking blocks stay valid on the next request.

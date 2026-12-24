@@ -13,6 +13,7 @@ from pydantic import BaseModel, ValidationError
 from kbqa.agent.usage import Usage
 from kbqa.llm import SMALL_MODEL_TIMEOUT_SECONDS
 from kbqa.models import Turn
+from kbqa.observability import span
 from kbqa.sessions import Session
 
 logger = logging.getLogger(__name__)
@@ -53,20 +54,21 @@ def _ask[Output: BaseModel](
 ) -> Output | None:
     """None if the call fails, so that the caller can carry on without it."""
     try:
-        response = client.messages.parse(
-            model=model,
-            max_tokens=1000,
-            system=system,
-            thinking={"type": "disabled"},
-            output_config={"effort": "low"},
-            output_format=output,
-            messages=[{"role": "user", "content": content}],
-            timeout=SMALL_MODEL_TIMEOUT_SECONDS,
-        )
+        with span("model_call", purpose=output.__name__.lower(), model=model):
+            response = client.messages.parse(
+                model=model,
+                max_tokens=1000,
+                system=system,
+                thinking={"type": "disabled"},
+                output_config={"effort": "low"},
+                output_format=output,
+                messages=[{"role": "user", "content": content}],
+                timeout=SMALL_MODEL_TIMEOUT_SECONDS,
+            )
     except anthropic.APIError, ValidationError:
         logger.warning("%s call failed", output.__name__, exc_info=True)
         return None
-    usage.add(response.model, response.usage.input_tokens, response.usage.output_tokens)
+    usage.add_response(response.model, response.usage)
     if response.stop_reason != "end_turn":
         return None
     return response.parsed_output

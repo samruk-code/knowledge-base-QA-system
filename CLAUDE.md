@@ -10,6 +10,9 @@ grounded citations and abstains when evidence is missing. See `ROADMAP.md` for p
 uv sync                          # install deps
 uv run pytest                    # tests (integration tests need the database)
 uv run python -m kbqa.evals run --retrieval-only  # eval; drop the flag to judge answers (costs money)
+uv run python -m kbqa.evals redteam --retrieval-only  # leak checks; drop the flag for injections
+uv run python -m kbqa.trace <request_id>  # why a question was answered as it was
+uv run python -m kbqa.report --since 24h  # latency, cost and guardrail rates
 uv run ruff check . --fix        # lint
 uv run ruff format .             # format
 uv run pyright                   # type check
