@@ -10,7 +10,7 @@ from kbqa.config import get_settings
 from kbqa.db import apply_schema, connect
 from kbqa.embeddings import InputType
 from kbqa.ingest import ingest_directory
-from kbqa.search import NO_FILTERS, Filters, bm25_search
+from kbqa.search import NO_FILTERS, Filters, bm25_search, document_chunks
 from kbqa.search import dense_search as search
 
 
@@ -82,3 +82,12 @@ def test_bm25_and_filters(conn: psycopg.Connection, tmp_path: Path) -> None:
     query = embedder.embed(["item"], "query")[0]
     dense = search(conn, query, ["public"], 5, Filters(doc_type="policy"))
     assert [h.source_path for h in dense] == ["policy.md"]
+
+
+def test_document_tool_respects_visibility(conn: psycopg.Connection, tmp_path: Path) -> None:
+    (tmp_path / "secret.md").write_text("# Secret\n\nSalaries.")
+    ingest_directory(conn, tmp_path, fixed_size(1200, 200), FakeEmbedder())
+
+    assert [h.chunk_index for h in document_chunks(conn, "secret.md", ["public"])] == [0]
+    conn.execute("UPDATE documents SET visibility = 'internal'")
+    assert document_chunks(conn, "secret.md", ["public"]) == []

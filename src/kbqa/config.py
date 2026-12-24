@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     embedding_model: str = "Qwen/Qwen3-Embedding-0.6B"
     llm_model: str = "claude-haiku-5-5"
-    judge_model: str = "claude-sonnet-5-6"  # grades answers in the eval
+    judge_model: str = "claude-opus-5-6"  # grades answers in the eval
     chunk_strategy: Literal["fixed", "headings"] = "fixed"
     chunk_size: int = 1200  # characters, about 300 tokens
     chunk_overlap: int = 200
@@ -23,6 +23,12 @@ class Settings(BaseSettings):
     retrieval_mode: Literal["dense", "bm25", "hybrid"] = "dense"
     rerank_model: str = ""  # a cross-encoder; empty turns reranking off
     rerank_candidates: int = 20
+    agent_model: str = "claude-sonnet-5-6"  # runs the agent loop and writes its answer
+    small_model: str = "claude-haiku-5-5"  # query rewriting and scope checks
+    agent_max_iterations: int = 5
+    agent_token_budget: int = 60_000
+    agent_time_budget_seconds: float = 60.0
+    agent_rewrite: bool = True
 
 
 @lru_cache

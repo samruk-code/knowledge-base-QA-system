@@ -1,21 +1,26 @@
 """HTTP API."""
 
+import logging
 from collections.abc import Iterator
 from datetime import date
 from functools import lru_cache
-from typing import Annotated
+from typing import Annotated, Literal
 
 import anthropic
 import psycopg
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from kbqa.agent.loop import make_agent, run_agent
 from kbqa.config import Settings, get_settings
 from kbqa.db import connect
 from kbqa.embeddings import Embedder, LocalEmbedder
 from kbqa.generate import GenerationError, generate
 from kbqa.retrieval import Retriever, make_retriever
 from kbqa.search import Filters
+
+logging.getLogger("kbqa").setLevel(get_settings().log_level)
+logging.basicConfig()
 
 app = FastAPI(title="Knowledge Base Q&A")
 
@@ -28,6 +33,7 @@ class QueryRequest(BaseModel):
     doc_type: str | None = Field(default=None, max_length=50)
     updated_after: date | None = None
     updated_before: date | None = None
+    mode: Literal["pipeline", "agent"] = "pipeline"
 
 
 class CitationOut(BaseModel):
@@ -42,6 +48,7 @@ class QueryResponse(BaseModel):
     citations: list[CitationOut]
     input_tokens: int
     output_tokens: int
+    confidence: Literal["high", "medium", "low"] | None = None  # agent mode only
 
 
 def get_connection(
@@ -77,6 +84,26 @@ def query(
     client: Annotated[anthropic.Anthropic, Depends(get_client)],
 ) -> QueryResponse:
     filters = Filters(request.doc_type, request.updated_after, request.updated_before)
+    if request.mode == "agent":  # `top_k` is the agent's own choice there
+        try:
+            result = run_agent(
+                make_agent(settings, client, retriever),
+                conn,
+                request.question,
+                visibility=["public"],
+                filters=filters,
+            )
+        except (anthropic.APIError, GenerationError) as error:
+            raise HTTPException(status_code=502, detail="answer generation failed") from error
+        return QueryResponse(
+            answer=result.text,
+            citations=[
+                CitationOut.model_validate(c, from_attributes=True) for c in result.citations
+            ],
+            input_tokens=result.usage.input_tokens,
+            output_tokens=result.usage.output_tokens,
+            confidence=result.confidence,
+        )
     hits = retriever.retrieve(
         conn, request.question, visibility=["public"], top_k=request.top_k, filters=filters
     )

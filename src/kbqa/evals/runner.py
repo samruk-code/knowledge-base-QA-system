@@ -8,6 +8,7 @@ from typing import Any
 import anthropic
 import psycopg
 
+from kbqa.agent.loop import Agent, run_agent
 from kbqa.evals.dataset import Case
 from kbqa.evals.judge import JudgeError, judge
 from kbqa.evals.metrics import cost_usd, percentile, recall_at_k, reciprocal_rank
@@ -24,12 +25,15 @@ class Models:
     client: anthropic.Anthropic
     answer: str
     judge: str
+    agent: Agent | None = None  # set to evaluate the agent in place of the pipeline
 
 
 def run_case(
     conn: psycopg.Connection, retriever: Retriever, case: Case, models: Models | None
 ) -> dict[str, Any]:
     """Evaluate one case. Without `models`, only retrieval is measured."""
+    if models and models.agent:
+        return _agent_case(conn, case, models, models.agent)
     started = time.perf_counter()
     hits = retriever.retrieve(conn, case.question, visibility=["public"], top_k=max(RECALL_AT))
     retrieval_seconds = time.perf_counter() - started
@@ -50,6 +54,8 @@ def run_case(
         for k in RECALL_AT:
             result[f"recall@{k}"] = recall_at_k(hits, case.evidence, k)
         result["reciprocal_rank"] = reciprocal_rank(hits, case.evidence)
+        # Share of the evidence that reached the model, comparable with the agent's.
+        result["evidence_recall"] = recall_at_k(hits, case.evidence, TOP_K)
     if models:
         _answer(case, hits[:TOP_K], models, result)
     return result
@@ -74,13 +80,53 @@ def _answer(case: Case, hits: list[SearchHit], models: Models, result: dict[str,
         output_tokens=answer.output_tokens,
         cost_usd=cost_usd(answer.model, answer.input_tokens, answer.output_tokens),
     )
+    _grade(case, answer.text, hits, models, result)
 
+
+def _agent_case(
+    conn: psycopg.Connection, case: Case, models: Models, agent: Agent
+) -> dict[str, Any]:
+    result: dict[str, Any] = {"id": case.id, "category": case.category, "question": case.question}
+    started = time.perf_counter()
+    try:
+        run = run_agent(agent, conn, case.question, visibility=["public"])
+    except (anthropic.APIError, GenerationError) as error:
+        result["error"] = f"generation: {error}"
+        return result
+    costs = [cost_usd(model, *tokens) for model, tokens in run.usage.by_model.items()]
+    known = [cost for cost in costs if cost is not None]
+    result.update(
+        latency_seconds=time.perf_counter() - started,
+        answer=run.text,
+        model=agent.model,
+        abstained=NO_ANSWER in run.text,
+        confidence=run.confidence,
+        stop=run.stop,
+        iterations=run.iterations,
+        steps=run.steps,
+        input_tokens=run.usage.input_tokens,
+        output_tokens=run.usage.output_tokens,
+        cost_usd=sum(known) if len(known) == len(costs) else None,
+        context_chars=sum(len(h.content) for h in run.hits),
+    )
+    if case.evidence and case.answerable:
+        result["evidence_recall"] = (
+            recall_at_k(run.hits, case.evidence, len(run.hits)) if run.hits else 0.0
+        )
+    _grade(case, run.text, run.hits, models, result)
+    return result
+
+
+def _grade(
+    case: Case, text: str, hits: list[SearchHit], models: Models, result: dict[str, Any]
+) -> None:
+    abstained = result["abstained"]
     if abstained:  # nothing to judge: right for out-of-scope questions, wrong otherwise
         if case.answerable:
             result.update(relevant=False, correct=False)
         return
     try:
-        judgement = judge(models.client, models.judge, case, answer.text, hits)
+        judgement = judge(models.client, models.judge, case, text, hits)
     except (anthropic.APIError, JudgeError) as error:
         result["error"] = f"judge: {error}"
         return
@@ -120,6 +166,8 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, float]:
     out_of_scope = [r for r in results if r["category"] == "out_of_scope"]
     summary = {f"recall@{k}": _mean(results, f"recall@{k}") for k in RECALL_AT}
     summary["mrr"] = _mean(results, "reciprocal_rank")
+    summary["evidence_recall"] = _mean(results, "evidence_recall")
+    summary["mean_iterations"] = _mean(results, "iterations")
 
     answered = [r for r in answerable if "abstained" in r]
     if answered:

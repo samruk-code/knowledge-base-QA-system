@@ -54,12 +54,14 @@ RETRIEVALS: list[tuple[Mode, str]] = [
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--contextual", action="store_true", help="add contextual retrieval")
+    parser.add_argument("--rerankers", nargs="*", choices=list(RERANKERS), default=list(RERANKERS))
     args = parser.parse_args()
+    retrievals = [(mode, r) for mode, r in RETRIEVALS if not r or r in args.rerankers]
 
     settings = get_settings()
     cases = load_cases(ROOT / "data" / "eval" / "golden.jsonl")
     embedder = LocalEmbedder(settings.embedding_model)
-    rerankers = {name: LocalReranker(model) for name, model in RERANKERS.items()}
+    rerankers = {name: LocalReranker(RERANKERS[name]) for name in args.rerankers}
     client = None
     if args.contextual:
         api_key = settings.anthropic_api_key.get_secret_value() or None
@@ -89,13 +91,14 @@ def main() -> None:
                     )
                     cost = cost_usd(settings.llm_model, int(billed), usage["output"])
                     print(f"{chunking}: {usage}, about ${cost or 0:.4f}")
-                for mode, rerank in RETRIEVALS:
+                for mode, rerank in retrievals:
                     retriever = Retriever(embedder, mode, rerankers.get(rerank))
                     results = run(conn, retriever, cases, None)
                     row = {"chunking": chunking, "chunks": count[0], "mode": mode}
                     row |= {"rerank": rerank or "-", **summarize(results)}
                     row["misses"] = [r["id"] for r in results if r.get("recall@5", 1) < 1]
                     rows.append(row)
+                    print(f"done: {chunking} {mode} {row['rerank']}", flush=True)
 
     columns = ["recall@1", "recall@3", "recall@5", "mrr"]
     print("| Chunking | Chunks | Search | Rerank | " + " | ".join(columns), end="")

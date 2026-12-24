@@ -109,6 +109,26 @@ def bm25_search(
     return _run(conn, BM25, visibility, top_k, filters, text=text)
 
 
+DOCUMENT = f"""
+WITH allowed AS ({ALLOWED})
+SELECT chunk_id, chunk_index, content, 1.0::float8 AS score, source_path, title, url, context
+FROM allowed
+WHERE source_path = %(source_path)s
+ORDER BY chunk_index
+LIMIT %(top_k)s
+"""
+
+
+def document_chunks(
+    conn: psycopg.Connection,
+    source_path: str,
+    visibility: list[str],
+    filters: Filters = NO_FILTERS,
+) -> list[SearchHit]:
+    """All chunks of one document in order, or none if the caller may not see it."""
+    return _run(conn, DOCUMENT, visibility, 1000, filters, source_path=source_path)
+
+
 def reciprocal_rank_fusion(rankings: Sequence[list[SearchHit]], k: int = 60) -> list[SearchHit]:
     """Merge rankings by rank alone, so their score scales do not need to be comparable."""
     scores: dict[int, float] = {}

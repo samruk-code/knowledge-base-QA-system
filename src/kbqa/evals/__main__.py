@@ -5,12 +5,14 @@ import hashlib
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import anthropic
 
+from kbqa.agent.loop import make_agent
 from kbqa.chunking import make_chunker
 from kbqa.config import Settings, get_settings
 from kbqa.contextualize import Contextualizer
@@ -44,13 +46,21 @@ def _client(settings: Settings) -> anthropic.Anthropic:
 
 def _models(settings: Settings) -> Models:
     client = _client(settings)
-    for model in (settings.llm_model, settings.judge_model):
+    for model in (
+        settings.llm_model,
+        settings.judge_model,
+        settings.agent_model,
+        settings.small_model,
+    ):
         client.models.retrieve(model)  # free, and fails here rather than once per case
     return Models(client, settings.llm_model, settings.judge_model)
 
 
 def _run(args: argparse.Namespace) -> int:
     settings = get_settings()
+    if args.pipeline == "agent" and args.retrieval_only:
+        print("the agent cannot run without the API", file=sys.stderr)
+        return 2
     cases = [c for c in load_cases(GOLDEN) if args.subset == "all" or c.ci]
     models = None if args.retrieval_only else _models(settings)
     embedder = LocalEmbedder(settings.embedding_model)
@@ -58,6 +68,9 @@ def _run(args: argparse.Namespace) -> int:
     contextualizer = None
     if settings.contextual_retrieval:
         contextualizer = Contextualizer(_client(settings), settings.llm_model)
+
+    if models and args.pipeline == "agent":
+        models = replace(models, agent=make_agent(settings, models.client, retriever))
 
     with connect(settings.database_url) as conn:
         conn.execute(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}")
@@ -73,6 +86,10 @@ def _run(args: argparse.Namespace) -> int:
         "config": {
             "commit": _git_commit(),
             "subset": args.subset,
+            "pipeline": args.pipeline,
+            "agent_model": models.agent.model if models and models.agent else None,
+            "agent_rewrite": models.agent.rewrite if models and models.agent else None,
+            "max_iterations": models.agent.max_iterations if models and models.agent else None,
             "golden_sha256": hashlib.sha256(GOLDEN.read_bytes()).hexdigest(),
             "embedding_model": settings.embedding_model,
             "chunk_strategy": settings.chunk_strategy,
@@ -144,6 +161,7 @@ def main() -> int:
 
     command = commands.add_parser("run", help="evaluate the golden set")
     command.add_argument("--subset", choices=["all", "ci"], default="all")
+    command.add_argument("--pipeline", choices=["pipeline", "agent"], default="pipeline")
     command.add_argument("--retrieval-only", action="store_true", help="no API calls, no cost")
     command.add_argument("--baseline", type=Path, help="fail on regression against this file")
     command.add_argument("--update-baseline", action="store_true", help="write --baseline")
