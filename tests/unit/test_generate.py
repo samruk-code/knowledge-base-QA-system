@@ -4,7 +4,13 @@ from typing import Any, cast
 import anthropic
 import pytest
 
-from kbqa.generate import NO_ANSWER, Citation, GenerationError, generate
+from kbqa.generate import (
+    NO_ANSWER,
+    Citation,
+    GenerationError,
+    fallback_options,
+    generate,
+)
 from kbqa.models import SearchHit
 
 HIT = SearchHit(7, 0, "Returns: 30 days.", 0.9, "policy.md", "Policies", "kb://policy.md")
@@ -47,3 +53,8 @@ def test_no_hits_skips_the_api() -> None:
 def test_unfinished_answer_raises() -> None:
     with pytest.raises(GenerationError, match="max_tokens"):
         generate(fake_client("max_tokens", []), "model", "Returns?", [HIT])
+
+
+def test_no_fallback_for_haiku() -> None:
+    assert fallback_options("claude-haiku-5-5") == {}
+    assert fallback_options("claude-sonnet-5-6")["fallbacks"] == "default"

@@ -6,6 +6,7 @@ import anthropic
 from pydantic import BaseModel, ValidationError
 
 from kbqa.evals.dataset import Case
+from kbqa.generate import fallback_options
 from kbqa.models import SearchHit
 
 SYSTEM = """You grade the answer of a customer support assistant for a menswear retailer.
@@ -61,8 +62,7 @@ def judge(
             system=SYSTEM,
             output_config={"effort": "low"},
             output_format=Verdict,
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
+            **fallback_options(model),
             messages=[{"role": "user", "content": judge_prompt(case, answer, hits)}],
         )
     except ValidationError as error:

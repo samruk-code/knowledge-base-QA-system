@@ -1,6 +1,7 @@
 """Answer a question from retrieved chunks, with API-provided citations."""
 
 from dataclasses import dataclass
+from typing import Any
 
 import anthropic
 from anthropic.types.beta import BetaSearchResultBlockParam
@@ -36,6 +37,13 @@ class Answer:
     model: str = ""  # the model that served it, which a fallback can change
 
 
+def fallback_options(model: str) -> dict[str, Any]:
+    """Let another model retry if a safety classifier declines. Haiku has no such fallback."""
+    if model.startswith("claude-haiku"):
+        return {}
+    return {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
+
+
 def _search_result(hit: SearchHit) -> BetaSearchResultBlockParam:
     return {
         "type": "search_result",
@@ -57,8 +65,7 @@ def generate(
         max_tokens=4000,  # includes thinking
         system=SYSTEM,
         output_config={"effort": "low"},
-        betas=["server-side-fallback-2026-07-01"],
-        fallbacks="default",  # another model retries if a safety classifier declines
+        **fallback_options(model),
         messages=[
             {
                 "role": "user",

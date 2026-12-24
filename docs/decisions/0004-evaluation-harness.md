@@ -31,7 +31,8 @@ is two files, so "did it retrieve the right document" would be close to 100% wha
   so the threshold is tight on purpose.
 - Follow-up cases carry their history, but the pipeline is single-turn until Phase 5, so
   they are expected to do badly.
-- The judge shares a model with the pipeline by default, which risks self-preference. Set
-  `JUDGE_MODEL` to change it. Its verdicts are unvalidated until a person labels a sample.
+- To save cost, answers use `claude-haiku-5-5` and the judge uses `claude-sonnet-5-6`
+  (`LLM_MODEL`, `JUDGE_MODEL`). The judge is kept stronger than the model it grades. Its
+  verdicts are unvalidated until a person labels a sample.
 - A quote split differently by a new chunker can count as a miss even if the answer is
   still reachable from two chunks.
