@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at       timestamptz NOT NULL DEFAULT now()
 );
 
+-- Added in Phase 6: only the principal that started a session may continue it.
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS owner text NOT NULL DEFAULT 'anonymous';
+
 CREATE TABLE IF NOT EXISTS turns (
     id                  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     session_id          uuid NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,

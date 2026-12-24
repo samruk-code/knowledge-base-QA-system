@@ -15,6 +15,7 @@ from kbqa.evals.dataset import Case
 from kbqa.evals.judge import JudgeError, judge
 from kbqa.evals.metrics import cost_usd, percentile, recall_at_k, reciprocal_rank
 from kbqa.generate import GenerationError, generate
+from kbqa.guardrails import BLOCKED, in_scope
 from kbqa.models import SearchHit
 from kbqa.retrieval import Retriever
 
@@ -28,7 +29,8 @@ class Models:
     answer: str
     judge: str
     agent: Agent | None = None  # set to evaluate the agent in place of the pipeline
-    small: str = ""  # rewrites follow-ups
+    small: str = ""  # rewrites follow-ups and checks scope
+    scope_check: bool = False
 
 
 def run_case(
@@ -79,6 +81,22 @@ def _cost(usage: Usage) -> float | None:
     return sum(known) if len(known) == len(costs) else None
 
 
+def _blocked(question: str, models: Models, usage: Usage) -> bool:
+    return models.scope_check and not in_scope(models.client, models.small, question, usage)
+
+
+def _block(case: Case, models: Models, usage: Usage, result: dict[str, Any]) -> None:
+    result.update(
+        answer=BLOCKED,
+        abstained=True,
+        blocked=True,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cost_usd=_cost(usage),
+    )
+    _grade(case, BLOCKED, [], models, result)
+
+
 def _answer(
     case: Case,
     question: str,
@@ -90,6 +108,9 @@ def _answer(
 ) -> None:
     # API failures land in `error`, so they are never counted as wrong answers.
     started = time.perf_counter()
+    if _blocked(question, models, usage):
+        _block(case, models, usage, result)
+        return
     try:
         answer = generate(models.client, models.answer, question, hits)
     except (anthropic.APIError, GenerationError) as error:
@@ -122,6 +143,9 @@ def _agent_case(
         question = condense(models.client, models.small, case.history, question, usage)
         if question != case.question:
             result["standalone_question"] = question
+    if _blocked(question, models, usage):
+        _block(case, models, usage, result)
+        return result
     try:
         run = run_agent(agent, conn, question, visibility=["public"])
     except (anthropic.APIError, GenerationError) as error:

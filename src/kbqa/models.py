@@ -13,6 +13,7 @@ class Document:
     doc_type: str
     last_updated: date | None
     text: str
+    visibility: str = "public"
 
 
 @dataclass(frozen=True)

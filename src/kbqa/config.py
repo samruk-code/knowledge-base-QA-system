@@ -3,8 +3,13 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import BaseModel, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class ApiKey(BaseModel):
+    key: SecretStr
+    visibility: list[str] = ["public"]
 
 
 class Settings(BaseSettings):
@@ -32,6 +37,22 @@ class Settings(BaseSettings):
     abstain_on_low_confidence: bool = False  # agent only; unmeasured
     history_keep_turns: int = 4  # exchanges kept word for word
     history_max_chars: int = 4000  # older ones are summarized once history passes this
+    api_keys: dict[str, ApiKey] = {}  # by principal name; no key means public documents only
+    llm_timeout_seconds: float = 20.0  # per attempt
+    llm_max_retries: int = 1  # by the SDK, before the fallback model is tried
+    fallback_model: str = "claude-sonnet-5-6"  # when llm_model fails; empty turns it off
+    breaker_threshold: int = 5  # transient failures in a row before a model is skipped
+    breaker_reset_seconds: float = 30.0
+    db_connect_timeout_seconds: int = 3
+    db_statement_timeout_ms: int = 5000
+    scope_check: bool = False  # an extra small-model call per question; unmeasured
+
+    @field_validator("api_keys")
+    @classmethod
+    def _reserved_name(cls, keys: dict[str, ApiKey]) -> dict[str, ApiKey]:
+        if "anonymous" in keys:
+            raise ValueError("'anonymous' is the name of callers without a key")
+        return keys
 
 
 @lru_cache

@@ -1,5 +1,6 @@
 """Text embeddings from a local Hugging Face model."""
 
+from collections.abc import Callable
 from threading import Lock
 from typing import Literal, Protocol
 
@@ -42,3 +43,20 @@ class LocalEmbedder:
                 f"expected {EMBEDDING_DIMENSIONS}"
             )
         return vectors.tolist()
+
+
+class LazyEmbedder:
+    """Loads on first use, so that a failed load is an error of the search, which can fall
+    back to keywords, and not of the whole request. A failed load is tried again next time."""
+
+    def __init__(self, model: str, load: Callable[[], Embedder]) -> None:
+        self.model = model
+        self._load = load
+        self._embedder: Embedder | None = None
+        self._lock = Lock()
+
+    def embed(self, texts: list[str], input_type: InputType) -> list[list[float]]:
+        with self._lock:
+            if self._embedder is None:
+                self._embedder = self._load()
+        return self._embedder.embed(texts, input_type)

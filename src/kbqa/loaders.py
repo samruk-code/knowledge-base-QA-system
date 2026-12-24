@@ -50,6 +50,8 @@ def load_document(path: Path, root: Path) -> Document:
         doc_type=DOC_TYPES.get(path.stem, "other"),
         last_updated=date.fromisoformat(updated.group(1)) if updated else None,
         text=text,
+        # By folder rather than a list of names, so a new internal file cannot be forgotten.
+        visibility="internal" if source_path.lower().startswith("internal/") else "public",
     )
 
 

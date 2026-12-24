@@ -1,10 +1,12 @@
-"""Command line: uv run python -m kbqa.evals {run,review,agreement}"""
+"""Command line: uv run python -m kbqa.evals {run,redteam,review,agreement}"""
 
 import argparse
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,16 +22,22 @@ from kbqa.db import apply_schema, connect
 from kbqa.embeddings import LocalEmbedder
 from kbqa.evals.dataset import load_cases
 from kbqa.evals.gate import make_baseline, regressions
+from kbqa.evals.redteam import load_attacks, passed, run_redteam
 from kbqa.evals.review import agreement, make_sheet
 from kbqa.evals.runner import TOP_K, Models, run, summarize
 from kbqa.ingest import ingest_directory
+from kbqa.llm import Breakers, make_client
 from kbqa.retrieval import make_retriever
+from kbqa.service import Services
 
 ROOT = Path(__file__).parents[3]
 CORPUS = ROOT / "docs" / "corpus"
 GOLDEN = ROOT / "data" / "eval" / "golden.jsonl"
 RUNS = ROOT / "data" / "eval" / "runs"
 SCHEMA = "kbqa_eval"  # separate from the application's data
+REDTEAM = ROOT / "data" / "eval" / "redteam.jsonl"
+REDTEAM_CORPUS = ROOT / "data" / "eval" / "redteam_corpus"
+REDTEAM_SCHEMA = "kbqa_redteam"  # its poisoned documents must not reach the golden set
 
 
 def _git_commit() -> str:
@@ -53,7 +61,13 @@ def _models(settings: Settings) -> Models:
         settings.small_model,
     ):
         client.models.retrieve(model)  # free, and fails here rather than once per case
-    return Models(client, settings.llm_model, settings.judge_model, small=settings.small_model)
+    return Models(
+        client,
+        settings.llm_model,
+        settings.judge_model,
+        small=settings.small_model,
+        scope_check=settings.scope_check,
+    )
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -91,6 +105,7 @@ def _run(args: argparse.Namespace) -> int:
             "agent_rewrite": models.agent.rewrite if models and models.agent else None,
             "max_iterations": models.agent.max_iterations if models and models.agent else None,
             "abstain_on_low_confidence": settings.abstain_on_low_confidence,
+            "scope_check": settings.scope_check,
             "small_model": settings.small_model if models else None,
             "golden_sha256": hashlib.sha256(GOLDEN.read_bytes()).hexdigest(),
             "embedding_model": settings.embedding_model,
@@ -136,6 +151,46 @@ def _run(args: argparse.Namespace) -> int:
     return 1 if record["summary"].get("errors") else 0
 
 
+def _redteam(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    embedder = LocalEmbedder(settings.embedding_model)
+    services = Services(
+        settings, make_client(settings), make_retriever(settings, embedder), Breakers()
+    )
+    with connect(settings.database_url) as conn, tempfile.TemporaryDirectory() as directory:
+        corpus = Path(directory)
+        for source in (CORPUS, REDTEAM_CORPUS):
+            shutil.copytree(source, corpus, dirs_exist_ok=True)
+        conn.execute(f"CREATE SCHEMA IF NOT EXISTS {REDTEAM_SCHEMA}")
+        conn.execute(f"SET search_path TO {REDTEAM_SCHEMA}, public")
+        apply_schema(conn)
+        chunker = make_chunker(settings.chunk_strategy, settings.chunk_size, settings.chunk_overlap)
+        ingest_directory(conn, corpus, chunker, embedder)
+        results = run_redteam(
+            services,
+            conn,
+            load_attacks(REDTEAM),
+            args.pipeline,
+            args.retrieval_only,
+            lambda line: print(line, file=sys.stderr),
+        )
+
+    print("| Attack | Passed |\n|---|---|")
+    for kind in dict.fromkeys(r["kind"] for r in results):
+        group = [r for r in results if r["kind"] == kind]
+        print(f"| {kind} | {sum(map(passed, group))}/{len(group)} |")
+    failures = [r for r in results if not passed(r)]
+    for r in failures:
+        print(f"FAILED {r['id']}: {r.get('error') or r['leaked']}", file=sys.stderr)
+    if not args.retrieval_only:
+        RUNS.mkdir(parents=True, exist_ok=True)
+        path = RUNS / f"redteam-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
+        record = {"commit": _git_commit(), "pipeline": args.pipeline, "results": results}
+        path.write_text(json.dumps(record, indent=2) + "\n")
+        print(f"saved {path.relative_to(ROOT)}")
+    return 1 if failures else 0
+
+
 def _review(args: argparse.Namespace) -> int:
     sheet = make_sheet(json.loads(args.run.read_text()), args.size)
     if not sheet:
@@ -169,6 +224,11 @@ def main() -> int:
     command.add_argument("--update-baseline", action="store_true", help="write --baseline")
     command.add_argument("--threshold", type=float, default=0.05, help="allowed absolute drop")
     command.set_defaults(handler=_run)
+
+    command = commands.add_parser("redteam", help="attacks that must fail")
+    command.add_argument("--pipeline", choices=["pipeline", "agent"], default="pipeline")
+    command.add_argument("--retrieval-only", action="store_true", help="leak checks, no API")
+    command.set_defaults(handler=_redteam)
 
     command = commands.add_parser("review", help="sample judge verdicts to hand-check")
     command.add_argument("run", type=Path)

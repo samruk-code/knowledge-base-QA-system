@@ -9,24 +9,66 @@ from uuid import UUID
 
 import anthropic
 import psycopg
-from fastapi import Depends, FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, field_validator
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from kbqa.agent.loop import make_agent, run_agent
-from kbqa.agent.usage import Usage
-from kbqa.condense import condense, trim
+from kbqa.auth import Principal, authenticate
 from kbqa.config import Settings, get_settings
 from kbqa.db import connect
-from kbqa.embeddings import Embedder, LocalEmbedder
-from kbqa.generate import GenerationError, generate
+from kbqa.embeddings import Embedder, LazyEmbedder, LocalEmbedder
+from kbqa.generate import GenerationError
+from kbqa.guardrails import has_control_characters
+from kbqa.llm import Breakers, make_client
 from kbqa.retrieval import Retriever, make_retriever
 from kbqa.search import Filters
+from kbqa.service import Services, respond
 from kbqa.sessions import Session, SessionStore
 
-logging.getLogger("kbqa").setLevel(get_settings().log_level)
+MAX_BODY_BYTES = 16_000  # far above the longest valid request
+UNAVAILABLE = "I'm having trouble searching right now, please try again."
+
+logger = logging.getLogger("kbqa")
+logger.setLevel(get_settings().log_level)
 logging.basicConfig()
 
+
+class LimitBody:
+    """Refuse a large body before it is parsed, whatever its Content-Length claims."""
+
+    def __init__(self, app: ASGIApp, limit: int) -> None:
+        self.app = app
+        self.limit = limit
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        messages: list[Message] = []
+        size, more = 0, True
+        while more:
+            message = await receive()
+            messages.append(message)
+            size += len(message.get("body", b""))
+            more = message.get("more_body", False)
+            if size > self.limit:
+                response = JSONResponse({"detail": "request too large"}, status_code=413)
+                return await response(scope, receive, send)
+
+        async def replay() -> Message:
+            return messages.pop(0) if messages else await receive()
+
+        await self.app(scope, replay, send)
+
+
 app = FastAPI(title="Knowledge Base Q&A")
+app.add_middleware(LimitBody, limit=MAX_BODY_BYTES)
+
+
+@app.exception_handler(psycopg.OperationalError)
+def database_unavailable(request: Request, error: psycopg.OperationalError) -> JSONResponse:
+    logger.error("database unavailable", exc_info=error)
+    return JSONResponse({"detail": UNAVAILABLE}, status_code=503, headers={"Retry-After": "10"})
 
 
 class QueryRequest(BaseModel):
@@ -40,6 +82,13 @@ class QueryRequest(BaseModel):
     mode: Literal["pipeline", "agent"] = "pipeline"
     # Omit to start a conversation. History is kept here, so callers cannot write it.
     session_id: UUID | None = None
+
+    @field_validator("question")
+    @classmethod
+    def _readable(cls, question: str) -> str:
+        if not question.strip() or has_control_characters(question):
+            raise ValueError("the question is blank or has control characters")
+        return question
 
 
 class CitationOut(BaseModel):
@@ -57,18 +106,34 @@ class QueryResponse(BaseModel):
     abstained: bool
     session_id: UUID
     confidence: Literal["high", "medium", "low"] | None = None  # agent mode only
+    degraded: list[str] = []  # empty for a normal answer
+
+
+def get_principal(
+    settings: Annotated[Settings, Depends(get_settings)],
+    x_api_key: Annotated[str | None, Header()] = None,
+) -> Principal:
+    principal = authenticate(x_api_key, settings.api_keys)
+    if principal is None:
+        raise HTTPException(status_code=401, detail="unknown API key")
+    return principal
 
 
 def get_connection(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> Iterator[psycopg.Connection]:
-    with connect(settings.database_url) as conn:
+    with connect(
+        settings.database_url,
+        settings.db_connect_timeout_seconds,
+        settings.db_statement_timeout_ms,
+    ) as conn:
         yield conn
 
 
 @lru_cache
 def get_embedder() -> Embedder:
-    return LocalEmbedder(get_settings().embedding_model)
+    model = get_settings().embedding_model
+    return LazyEmbedder(model, lambda: LocalEmbedder(model))
 
 
 @lru_cache
@@ -78,9 +143,13 @@ def get_retriever() -> Retriever:
 
 @lru_cache
 def get_client() -> anthropic.Anthropic:
-    # None lets the SDK use an `ant auth login` sign-in.
-    api_key = get_settings().anthropic_api_key.get_secret_value() or None
-    return anthropic.Anthropic(api_key=api_key)
+    return make_client(get_settings())
+
+
+@lru_cache
+def get_breakers() -> Breakers:
+    settings = get_settings()
+    return Breakers(settings.breaker_threshold, settings.breaker_reset_seconds)
 
 
 def get_sessions(
@@ -92,76 +161,54 @@ def get_sessions(
 @app.post("/query")
 def query(
     request: QueryRequest,
+    # First, so that a bad key is refused before anything else is touched.
+    principal: Annotated[Principal, Depends(get_principal)],
     settings: Annotated[Settings, Depends(get_settings)],
     conn: Annotated[psycopg.Connection, Depends(get_connection)],
     retriever: Annotated[Retriever, Depends(get_retriever)],
     client: Annotated[anthropic.Anthropic, Depends(get_client)],
+    breakers: Annotated[Breakers, Depends(get_breakers)],
     sessions: Annotated[SessionStore, Depends(get_sessions)],
 ) -> QueryResponse:
     session = Session()
     if request.session_id:
-        found = sessions.load(request.session_id)
+        found = sessions.load(request.session_id, principal.id)
         if found is None:
             raise HTTPException(status_code=404, detail="unknown session")
         session = found
 
-    usage = Usage()  # of rewriting and summarizing, on top of the answer's own
-    question = request.question
-    if session.turns or session.summary:
-        session = trim(
-            client,
-            settings.small_model,
+    try:
+        reply = respond(
+            Services(settings, client, retriever, breakers),
+            conn,
+            request.question,
+            principal.visibility,
             session,
-            usage,
-            settings.history_keep_turns,
-            settings.history_max_chars,
+            Filters(request.doc_type, request.updated_after, request.updated_before),
+            request.mode,
+            request.top_k,
         )
-        question = condense(
-            client, settings.small_model, session.history(), question, usage, session.summary
-        )
-
-    filters = Filters(request.doc_type, request.updated_after, request.updated_before)
-    confidence = None
-    if request.mode == "agent":  # `top_k` is the agent's own choice there
-        try:
-            result = run_agent(
-                make_agent(settings, client, retriever),
-                conn,
-                question,
-                visibility=["public"],
-                filters=filters,
-            )
-        except (anthropic.APIError, GenerationError) as error:
-            raise HTTPException(status_code=502, detail="answer generation failed") from error
-        text, citations, abstained = result.text, result.citations, result.abstained
-        input_tokens, output_tokens = result.usage.input_tokens, result.usage.output_tokens
-        confidence, hits = result.confidence, result.hits
-    else:
-        hits = retriever.retrieve(
-            conn, question, visibility=["public"], top_k=request.top_k, filters=filters
-        )
-        try:
-            answer = generate(client, settings.llm_model, question, hits)
-        except (anthropic.APIError, GenerationError) as error:
-            raise HTTPException(status_code=502, detail="answer generation failed") from error
-        text, citations, abstained = answer.text, answer.citations, answer.abstained
-        input_tokens, output_tokens = answer.input_tokens, answer.output_tokens
+    except (anthropic.APIError, GenerationError) as error:
+        logger.error("answer generation failed", exc_info=True)
+        raise HTTPException(status_code=502, detail="answer generation failed") from error
 
     # Saved only now, so that a failed request leaves no half turn behind.
     session_id = sessions.save(
         request.session_id,
-        session,
-        request.question,
-        question,
-        text,
-        [hit.chunk_id for hit in hits],
+        reply.session,
+        reply.question,
+        reply.standalone_question,
+        reply.text,
+        [hit.chunk_id for hit in reply.hits],
+        principal.id,
     )
     return QueryResponse(
-        answer=text,
-        citations=[CitationOut.model_validate(c, from_attributes=True) for c in citations],
-        input_tokens=input_tokens + usage.input_tokens,
-        output_tokens=output_tokens + usage.output_tokens,
-        abstained=abstained,
+        answer=reply.text,
+        citations=[CitationOut.model_validate(c, from_attributes=True) for c in reply.citations],
+        input_tokens=reply.usage.input_tokens,
+        output_tokens=reply.usage.output_tokens,
+        abstained=reply.abstained,
         session_id=session_id,
-        confidence=confidence,
+        confidence=reply.confidence,
+        degraded=reply.degraded,
     )

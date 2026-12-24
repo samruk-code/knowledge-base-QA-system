@@ -97,22 +97,61 @@ def test_document_tool_respects_visibility(conn: psycopg.Connection, tmp_path: P
 
 def test_sessions_are_separate_and_summaries_hide_old_turns(conn: psycopg.Connection) -> None:
     store = SessionStore(conn)
-    first = store.save(None, Session(), "q1", "q1", "a1", [1, 2])
-    other = store.save(None, Session(), "other", "other", "a", [])
-    store.save(first, Session(), "q2", "q2", "a2", [])
+    first = store.save(None, Session(), "q1", "q1", "a1", [1, 2], "ann")
+    other = store.save(None, Session(), "other", "other", "a", [], "ann")
+    store.save(first, Session(), "q2", "q2", "a2", [], "ann")
 
-    loaded = store.load(first)
+    loaded = store.load(first, "ann")
     assert loaded is not None
     assert [(t.question, t.answer) for t in loaded.turns] == [("q1", "a1"), ("q2", "a2")]
-    assert store.load(uuid4()) is None
+    assert store.load(uuid4(), "ann") is None
+    assert store.load(first, "bob") is None
+    assert store.load(first, "anonymous") is None
 
     summarized = Session("about q1", loaded.turns[0].id, loaded.turns[1:])
-    store.save(first, summarized, "q3", "q3", "a3", [])
-    store.save(first, Session(), "q4", "q4", "a4", [])  # a stale request
+    store.save(first, summarized, "q3", "q3", "a3", [], "ann")
+    store.save(first, Session(), "q4", "q4", "a4", [], "ann")  # a stale request
 
-    loaded = store.load(first)
+    loaded = store.load(first, "ann")
     assert loaded is not None
     assert loaded.summary == "about q1"
     assert [t.question for t in loaded.turns] == ["q2", "q3", "q4"]
-    untouched = store.load(other)
+    untouched = store.load(other, "ann")
     assert untouched is not None and len(untouched.turns) == 1
+
+
+def test_internal_folder_is_hidden_from_public_callers(
+    conn: psycopg.Connection, tmp_path: Path
+) -> None:
+    (tmp_path / "internal").mkdir()
+    (tmp_path / "internal" / "margins.md").write_text("# Margins\n\nShipping margin is 40%.")
+    (tmp_path / "shipping.md").write_text("# Shipping\n\nShipping costs $5.95.")
+    chunker, embedder = fixed_size(1200, 200), FakeEmbedder()
+    ingest_directory(conn, tmp_path, chunker, embedder)
+    query = embedder.embed(["shipping margin"], "query")[0]
+    everything = ["public", "internal"]
+
+    for hits in (search(conn, query, ["public"]), bm25_search(conn, "shipping margin", ["public"])):
+        assert [h.source_path for h in hits] == ["shipping.md"]
+    assert document_chunks(conn, "internal/margins.md", ["public"]) == []
+    assert document_chunks(conn, "internal/margins.md", everything) != []
+    assert len(search(conn, query, everything)) == 2
+
+
+def test_moving_a_file_into_internal_reingests_it(conn: psycopg.Connection, tmp_path: Path) -> None:
+    (tmp_path / "notes.md").write_text("# Notes\n\nShipping.")
+    chunker, embedder = fixed_size(1200, 200), FakeEmbedder()
+    ingest_directory(conn, tmp_path, chunker, embedder)
+    (tmp_path / "internal").mkdir()
+    (tmp_path / "notes.md").rename(tmp_path / "internal" / "notes.md")
+    ingest_directory(conn, tmp_path, chunker, embedder)
+
+    assert bm25_search(conn, "shipping", ["public"]) == []
+
+
+def test_slow_queries_are_cancelled() -> None:
+    with (
+        connect(get_settings().database_url, 3, statement_timeout_ms=50) as conn,
+        pytest.raises(psycopg.OperationalError),
+    ):
+        conn.execute("SELECT pg_sleep(1)")

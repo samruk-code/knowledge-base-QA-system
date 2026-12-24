@@ -14,6 +14,7 @@ from anthropic.types.beta import BetaToolParam
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from kbqa.agent.usage import Usage
+from kbqa.llm import SMALL_MODEL_TIMEOUT_SECONDS
 from kbqa.models import SearchHit
 from kbqa.retrieval import Retriever
 from kbqa.search import NO_FILTERS, Filters, document_chunks
@@ -127,6 +128,7 @@ class Toolbox:
     usage: Usage
     filters: Filters = NO_FILTERS  # set by the caller; the model can only narrow further
     seen: dict[int, SearchHit] = field(default_factory=dict)  # every chunk shown to the model
+    degraded: list[str] = field(default_factory=list)  # what retrieval had to do without
 
     def run(self, name: str, arguments: object) -> dict[str, object]:
         if name not in TOOLS or name == FINAL_TOOL:
@@ -147,6 +149,8 @@ class Toolbox:
                     return self._scope(request.question)
                 case _:
                     raise ToolError(f"unknown tool {name}")
+        except psycopg.OperationalError:
+            raise  # an outage: the model would report it as a fact that is missing
         except (psycopg.Error, anthropic.APIError) as error:
             raise ToolError(f"{name} failed: {type(error).__name__}") from error
 
@@ -164,7 +168,9 @@ class Toolbox:
 
     def _search(self, query: str, top_k: int, filters: Filters) -> dict[str, object]:
         top_k = min(max(top_k, 1), MAX_TOP_K)
-        hits = self.retriever.retrieve(self.conn, query, self.visibility, top_k, filters)
+        hits = self.retriever.retrieve(
+            self.conn, query, self.visibility, top_k, filters, self.degraded
+        )
         return {"chunks": self._show(hits)}
 
     def _document(self, request: GetDocumentById) -> dict[str, object]:
@@ -206,6 +212,7 @@ class Toolbox:
             output_config={"effort": "low"},
             output_format=Scope,
             messages=[{"role": "user", "content": question}],
+            timeout=SMALL_MODEL_TIMEOUT_SECONDS,
         )
         self.usage.add(response.model, response.usage.input_tokens, response.usage.output_tokens)
         if response.stop_reason != "end_turn" or response.parsed_output is None:

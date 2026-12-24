@@ -45,6 +45,13 @@ uv run python -m kbqa.evals run                   # full scorecard, calls the Cl
 uv run python -m kbqa.evals run --retrieval-only  # free, no API key
 ```
 
+Attacks (injected instructions, internal documents, personal data) have their own set:
+
+```bash
+uv run python -m kbqa.evals redteam                   # calls the Claude API
+uv run python -m kbqa.evals redteam --retrieval-only  # leak checks only, free; runs in CI
+```
+
 Each run prints a table and is saved to `data/eval/runs/`. To check the judge, label a sample
 of its verdicts and compare:
 
@@ -111,6 +118,13 @@ docker compose up -d            # Postgres + pgvector
 uv run python scripts/ingest.py # first run downloads the embedding model (about 1.2 GB)
 uv run uvicorn kbqa.api.app:app
 ```
+
+Without a key, only public documents are searched. Set `API_KEYS` (see `.env.example`) and send
+`-H 'X-API-Key: <key>'` to search what that key may see. Documents under an `internal/` folder of
+the corpus are hidden from everyone else.
+
+When something fails, the response says so in `degraded`
+([ADR 0006](docs/decisions/0006-guardrails-and-reliability.md)).
 
 The `ant` CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
 

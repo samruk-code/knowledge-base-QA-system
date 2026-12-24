@@ -21,6 +21,7 @@ def _content_hash(models: list[str], document: Document, chunks: list[str]) -> s
         document.url,
         document.doc_type,
         str(document.last_updated),
+        document.visibility,
         chunks,
     ]
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
@@ -58,8 +59,8 @@ def ingest_directory(
             row = conn.execute(
                 """
                 INSERT INTO documents
-                    (source_path, title, url, doc_type, last_updated, content_hash)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                    (source_path, title, url, doc_type, last_updated, content_hash, visibility)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
                 """,
                 (
@@ -69,6 +70,7 @@ def ingest_directory(
                     document.doc_type,
                     document.last_updated,
                     content_hash,
+                    document.visibility,
                 ),
             ).fetchone()
             assert row is not None

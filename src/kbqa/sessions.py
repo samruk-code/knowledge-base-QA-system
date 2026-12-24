@@ -1,6 +1,7 @@
 """Conversation history in Postgres.
 
-Sessions have no owner yet: whoever holds an id can continue that conversation (Phase 6).
+Only the principal that started a session can continue it. Anonymous callers share one
+principal, so among them the id is the only secret.
 """
 
 from dataclasses import dataclass, field
@@ -35,9 +36,11 @@ class Session:
 class SessionStore:
     conn: psycopg.Connection
 
-    def load(self, session_id: UUID) -> Session | None:
+    def load(self, session_id: UUID, owner: str) -> Session | None:
+        """None for a missing session and for another principal's."""
         row = self.conn.execute(
-            "SELECT summary, summarized_up_to FROM sessions WHERE id = %s", (session_id,)
+            "SELECT summary, summarized_up_to FROM sessions WHERE id = %s AND owner = %s",
+            (session_id, owner),
         ).fetchone()
         if row is None:
             return None
@@ -55,12 +58,13 @@ class SessionStore:
         standalone_question: str,
         answer: str,
         chunk_ids: list[int],
+        owner: str,
     ) -> UUID:
         """Add one exchange and the session's summary, creating the session if it is new."""
         with self.conn.transaction():
             if session_id is None:
                 row = self.conn.execute(
-                    "INSERT INTO sessions DEFAULT VALUES RETURNING id"
+                    "INSERT INTO sessions (owner) VALUES (%s) RETURNING id", (owner,)
                 ).fetchone()
                 assert row is not None
                 session_id = row[0]
