@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 Knowledge Base Q&A system: a ReAct agent that answers questions over a private corpus with
-grounded citations and abstains when evidence is missing. See `ROADMAP.md` for phases and
+grounded citations and abstains when evidence is missing. See
 `system-design/Knowledge Base Q&A System.pdf` for the design.
 
 ## Commands

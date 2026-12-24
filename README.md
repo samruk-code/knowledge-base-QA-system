@@ -122,8 +122,7 @@ Python, FastAPI, Pydantic, Postgres with pgvector, Anthropic SDK, `uv`, `ruff`, 
 ├── tests/                     # unit and integration tests
 ├── CLAUDE.md                  # conventions and commands
 ├── docker-compose.yml         # Postgres + pgvector
-├── pyproject.toml
-└── ROADMAP.md
+└── pyproject.toml
 ```
 
 ## Getting started
@@ -180,7 +179,6 @@ For development: `uv run pre-commit install` and `uv run pytest` (needs the data
 
 ## Documentation
 
-- [ROADMAP.md](ROADMAP.md): phased plan with task checklists
 - [docs/decisions/](docs/decisions/): architecture decision records
 - [CLAUDE.md](CLAUDE.md): commands and conventions
 - [system-design/](system-design/): the system design document this project follows
