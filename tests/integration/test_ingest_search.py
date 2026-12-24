@@ -1,6 +1,7 @@
 from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
+from uuid import uuid4
 
 import psycopg
 import pytest
@@ -12,6 +13,7 @@ from kbqa.embeddings import InputType
 from kbqa.ingest import ingest_directory
 from kbqa.search import NO_FILTERS, Filters, bm25_search, document_chunks
 from kbqa.search import dense_search as search
+from kbqa.sessions import Session, SessionStore
 
 
 class FakeEmbedder:
@@ -91,3 +93,26 @@ def test_document_tool_respects_visibility(conn: psycopg.Connection, tmp_path: P
     assert [h.chunk_index for h in document_chunks(conn, "secret.md", ["public"])] == [0]
     conn.execute("UPDATE documents SET visibility = 'internal'")
     assert document_chunks(conn, "secret.md", ["public"]) == []
+
+
+def test_sessions_are_separate_and_summaries_hide_old_turns(conn: psycopg.Connection) -> None:
+    store = SessionStore(conn)
+    first = store.save(None, Session(), "q1", "q1", "a1", [1, 2])
+    other = store.save(None, Session(), "other", "other", "a", [])
+    store.save(first, Session(), "q2", "q2", "a2", [])
+
+    loaded = store.load(first)
+    assert loaded is not None
+    assert [(t.question, t.answer) for t in loaded.turns] == [("q1", "a1"), ("q2", "a2")]
+    assert store.load(uuid4()) is None
+
+    summarized = Session("about q1", loaded.turns[0].id, loaded.turns[1:])
+    store.save(first, summarized, "q3", "q3", "a3", [])
+    store.save(first, Session(), "q4", "q4", "a4", [])  # a stale request
+
+    loaded = store.load(first)
+    assert loaded is not None
+    assert loaded.summary == "about q1"
+    assert [t.question for t in loaded.turns] == ["q2", "q3", "q4"]
+    untouched = store.load(other)
+    assert untouched is not None and len(untouched.turns) == 1

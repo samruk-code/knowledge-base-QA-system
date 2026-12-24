@@ -20,7 +20,13 @@ from kbqa.agent.tools import (
 )
 from kbqa.agent.usage import Usage
 from kbqa.config import Settings
-from kbqa.generate import NO_ANSWER, Citation, GenerationError, fallback_options
+from kbqa.generate import (
+    NO_ANSWER,
+    Citation,
+    GenerationError,
+    fallback_options,
+    is_refusal,
+)
 from kbqa.models import SearchHit
 from kbqa.retrieval import Retriever
 from kbqa.search import NO_FILTERS, Filters
@@ -34,6 +40,8 @@ Break a question with several parts into one search for each, and search again i
 missing. Stop searching once you have what you need.
 Cite every fact with the chunk_id and a short quote copied exactly from that chunk.
 If the knowledge base does not contain the answer, set answer to exactly: {NO_ANSWER}
+If sources disagree, give both, say which was updated more recently, rely on that one and cite \
+both.
 Keep the answer short and direct."""
 
 REWRITE_SYSTEM = """Split a customer question into the standalone search queries needed to answer \
@@ -60,6 +68,7 @@ class Agent:
     token_budget: int = 60_000  # input plus output, across all calls for one question
     time_budget_seconds: float = 60.0
     rewrite: bool = True
+    abstain_on_low_confidence: bool = False
 
 
 @dataclass(frozen=True)
@@ -73,6 +82,10 @@ class AgentResult:
     hits: list[SearchHit]  # every chunk the model was shown
     steps: list[dict[str, Any]] = field(default_factory=list)
 
+    @property
+    def abstained(self) -> bool:
+        return is_refusal(self.text)
+
 
 def make_agent(settings: Settings, client: anthropic.Anthropic, retriever: Retriever) -> Agent:
     return Agent(
@@ -84,6 +97,7 @@ def make_agent(settings: Settings, client: anthropic.Anthropic, retriever: Retri
         settings.agent_token_budget,
         settings.agent_time_budget_seconds,
         settings.agent_rewrite,
+        settings.abstain_on_low_confidence,
     )
 
 
@@ -109,7 +123,7 @@ def check_citations(
             citations.setdefault(
                 hit.chunk_id, Citation(hit.title, hit.url, hit.chunk_id, item.quote)
             )
-    if not citations and NO_ANSWER not in final.answer:
+    if not citations and not is_refusal(final.answer):
         problems.append("an answer needs at least one valid citation")
     return list(citations.values()), problems
 
@@ -221,7 +235,10 @@ def run_agent(
                     last = iteration == agent.max_iterations
                     if problems and not last:
                         raise ToolError("; ".join(problems))
-                    if citations or NO_ANSWER in final.answer:
+                    low = agent.abstain_on_low_confidence and final.confidence == "low"
+                    if is_refusal(final.answer) or (low and citations):
+                        return finish("answered", iteration, confidence=final.confidence)
+                    if citations:
                         return finish(
                             "answered", iteration, final.answer, citations, final.confidence
                         )

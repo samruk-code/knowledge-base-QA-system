@@ -26,7 +26,7 @@ NO_FILTERS = Filters()
 # Every search reads from this. Visibility and filters belong here, never in the prompt.
 ALLOWED = """
 SELECT c.id AS chunk_id, c.chunk_index, c.content, c.context, c.embedding, c.tsv,
-       d.source_path, d.title, d.url
+       d.source_path, d.title, d.url, d.last_updated
 FROM chunks c JOIN documents d ON d.id = c.document_id
 WHERE d.visibility = ANY(%(visibility)s)
   AND (%(doc_type)s::text IS NULL OR d.doc_type = %(doc_type)s)
@@ -38,7 +38,8 @@ WHERE d.visibility = ANY(%(visibility)s)
 DENSE = f"""
 WITH allowed AS ({ALLOWED})
 SELECT chunk_id, chunk_index, content, 1 - (embedding <=> %(vector)s) AS score,
-       source_path, title, url, context
+       source_path, title, url, context,
+       last_updated
 FROM allowed
 ORDER BY embedding <=> %(vector)s, chunk_id
 LIMIT %(top_k)s
@@ -68,7 +69,8 @@ scores AS (
     FROM terms t JOIN idf i USING (lexeme) JOIN lengths l USING (chunk_id) CROSS JOIN corpus c
     GROUP BY t.chunk_id
 )
-SELECT chunk_id, chunk_index, content, score::float8 AS score, source_path, title, url, context
+SELECT chunk_id, chunk_index, content, score::float8 AS score, source_path, title, url, context,
+       last_updated
 FROM scores JOIN allowed USING (chunk_id)
 ORDER BY score DESC, chunk_id
 LIMIT %(top_k)s
@@ -111,7 +113,8 @@ def bm25_search(
 
 DOCUMENT = f"""
 WITH allowed AS ({ALLOWED})
-SELECT chunk_id, chunk_index, content, 1.0::float8 AS score, source_path, title, url, context
+SELECT chunk_id, chunk_index, content, 1.0::float8 AS score, source_path, title, url, context,
+       last_updated
 FROM allowed
 WHERE source_path = %(source_path)s
 ORDER BY chunk_index

@@ -26,4 +26,23 @@ ALTER TABLE chunks ADD COLUMN IF NOT EXISTS context text NOT NULL DEFAULT '';
 ALTER TABLE chunks ADD COLUMN IF NOT EXISTS tsv tsvector
     GENERATED ALWAYS AS (to_tsvector('english', context || ' ' || content)) STORED;
 
+-- Added in Phase 5: conversations. One row in `turns` per question and its answer.
+CREATE TABLE IF NOT EXISTS sessions (
+    id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    summary          text NOT NULL DEFAULT '',
+    summarized_up_to bigint NOT NULL DEFAULT 0, -- the last turn id the summary covers
+    created_at       timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS turns (
+    id                  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    session_id          uuid NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+    question            text NOT NULL,
+    standalone_question text NOT NULL,
+    answer              text NOT NULL,
+    chunk_ids           bigint[] NOT NULL, -- what the model was shown
+    created_at          timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS turns_session ON turns (session_id, id);
+
 -- No vector index: exact search is accurate and fast at this size.

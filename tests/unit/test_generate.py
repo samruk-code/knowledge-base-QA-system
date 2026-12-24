@@ -10,6 +10,7 @@ from kbqa.generate import (
     GenerationError,
     fallback_options,
     generate,
+    is_refusal,
 )
 from kbqa.models import SearchHit
 
@@ -42,6 +43,23 @@ def test_joins_text_and_keeps_one_citation_per_chunk() -> None:
     assert answer.text == "You have 30 days."
     assert answer.citations == [Citation("Policies", "kb://policy.md", 7, "30 days")]
     assert (answer.input_tokens, answer.output_tokens) == (10, 5)
+
+
+@pytest.mark.parametrize("index", [None, 3])
+def test_an_answer_without_a_valid_citation_is_withheld(index: int | None) -> None:
+    citations = [
+        SimpleNamespace(type="search_result_location", search_result_index=index, cited_text="x")
+    ]
+    block = SimpleNamespace(type="text", text="90 days.", citations=citations if index else None)
+
+    answer = generate(fake_client("end_turn", [block]), "model", "Returns?", [HIT])
+
+    assert (answer.text, answer.citations, answer.abstained) == (NO_ANSWER, [], True)
+
+
+def test_only_the_bare_sentence_is_a_refusal() -> None:
+    assert is_refusal(f"  {NO_ANSWER}\n")
+    assert not is_refusal(f"Returns take 90 days. {NO_ANSWER}")
 
 
 def test_no_hits_skips_the_api() -> None:

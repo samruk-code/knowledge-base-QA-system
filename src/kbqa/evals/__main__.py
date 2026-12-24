@@ -53,7 +53,7 @@ def _models(settings: Settings) -> Models:
         settings.small_model,
     ):
         client.models.retrieve(model)  # free, and fails here rather than once per case
-    return Models(client, settings.llm_model, settings.judge_model)
+    return Models(client, settings.llm_model, settings.judge_model, small=settings.small_model)
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -90,6 +90,8 @@ def _run(args: argparse.Namespace) -> int:
             "agent_model": models.agent.model if models and models.agent else None,
             "agent_rewrite": models.agent.rewrite if models and models.agent else None,
             "max_iterations": models.agent.max_iterations if models and models.agent else None,
+            "abstain_on_low_confidence": settings.abstain_on_low_confidence,
+            "small_model": settings.small_model if models else None,
             "golden_sha256": hashlib.sha256(GOLDEN.read_bytes()).hexdigest(),
             "embedding_model": settings.embedding_model,
             "chunk_strategy": settings.chunk_strategy,

@@ -22,13 +22,14 @@ def hit(doc: str, content: str) -> SearchHit:
 
 
 def test_golden_set_matches_the_corpus() -> None:
-    assert 30 <= len(CASES) <= 50
+    assert 30 <= len(CASES) <= 80
     assert {c.category for c in CASES} == {
         "single_doc",
         "multi_doc",
         "follow_up",
         "out_of_scope",
         "exact_term",
+        "conflict",
     }
     for case in CASES:
         assert case.evidence or not case.answerable, case.id
@@ -70,6 +71,8 @@ def test_summary_separates_abstentions_and_errors() -> None:
     assert summary["correctness"] == 0.5
     assert summary["faithfulness"] == 1
     assert summary["abstention_accuracy"] == 1
+    assert summary["false_answer_rate"] == 0
+    assert summary["false_abstention_rate"] == 0.5
     assert summary["errors"] == 1
     assert "mrr" not in summary
 

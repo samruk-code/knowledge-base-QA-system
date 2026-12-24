@@ -10,7 +10,11 @@ from pypdf import PdfReader
 from kbqa.models import Document
 
 SUFFIXES = {".md", ".html", ".pdf"}
-DOC_TYPES = {"policy": "policy", "product_descriptions": "product"}
+DOC_TYPES = {
+    "policy": "policy",
+    "policy_2026-01-01": "policy",  # superseded, kept to test conflicting sources
+    "product_descriptions": "product",
+}
 LAST_UPDATED = re.compile(r"Last updated:\s*(\d{4}-\d{2}-\d{2})")
 
 

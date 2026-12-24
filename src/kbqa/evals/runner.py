@@ -9,10 +9,12 @@ import anthropic
 import psycopg
 
 from kbqa.agent.loop import Agent, run_agent
+from kbqa.agent.usage import Usage
+from kbqa.condense import condense
 from kbqa.evals.dataset import Case
 from kbqa.evals.judge import JudgeError, judge
 from kbqa.evals.metrics import cost_usd, percentile, recall_at_k, reciprocal_rank
-from kbqa.generate import NO_ANSWER, GenerationError, generate
+from kbqa.generate import GenerationError, generate
 from kbqa.models import SearchHit
 from kbqa.retrieval import Retriever
 
@@ -26,6 +28,7 @@ class Models:
     answer: str
     judge: str
     agent: Agent | None = None  # set to evaluate the agent in place of the pipeline
+    small: str = ""  # rewrites follow-ups
 
 
 def run_case(
@@ -34,8 +37,14 @@ def run_case(
     """Evaluate one case. Without `models`, only retrieval is measured."""
     if models and models.agent:
         return _agent_case(conn, case, models, models.agent)
+    usage = Usage()
+    question, condense_seconds = case.question, 0.0
+    if models and case.history:  # retrieval-only runs search the follow-up as written
+        started = time.perf_counter()
+        question = condense(models.client, models.small, case.history, case.question, usage)
+        condense_seconds = time.perf_counter() - started
     started = time.perf_counter()
-    hits = retriever.retrieve(conn, case.question, visibility=["public"], top_k=max(RECALL_AT))
+    hits = retriever.retrieve(conn, question, visibility=["public"], top_k=max(RECALL_AT))
     retrieval_seconds = time.perf_counter() - started
 
     result: dict[str, Any] = {
@@ -50,6 +59,8 @@ def run_case(
         # Text the model would read. Bigger chunks raise recall@k by sending more of it.
         "context_chars": sum(len(h.content) for h in hits[:TOP_K]),
     }
+    if question != case.question:
+        result["standalone_question"] = question
     if case.evidence and case.answerable:
         for k in RECALL_AT:
             result[f"recall@{k}"] = recall_at_k(hits, case.evidence, k)
@@ -57,28 +68,45 @@ def run_case(
         # Share of the evidence that reached the model, comparable with the agent's.
         result["evidence_recall"] = recall_at_k(hits, case.evidence, TOP_K)
     if models:
-        _answer(case, hits[:TOP_K], models, result)
+        _answer(case, question, hits[:TOP_K], models, usage, condense_seconds, result)
     return result
 
 
-def _answer(case: Case, hits: list[SearchHit], models: Models, result: dict[str, Any]) -> None:
+def _cost(usage: Usage) -> float | None:
+    """None if any model has no known price."""
+    costs = [cost_usd(model, *tokens) for model, tokens in usage.by_model.items()]
+    known = [cost for cost in costs if cost is not None]
+    return sum(known) if len(known) == len(costs) else None
+
+
+def _answer(
+    case: Case,
+    question: str,
+    hits: list[SearchHit],
+    models: Models,
+    usage: Usage,
+    condense_seconds: float,
+    result: dict[str, Any],
+) -> None:
     # API failures land in `error`, so they are never counted as wrong answers.
     started = time.perf_counter()
     try:
-        # The pipeline is single-turn: it does not see `case.history` yet (Phase 5).
-        answer = generate(models.client, models.answer, case.question, hits)
+        answer = generate(models.client, models.answer, question, hits)
     except (anthropic.APIError, GenerationError) as error:
         result["error"] = f"generation: {error}"
         return
-    result["latency_seconds"] = result["retrieval_seconds"] + time.perf_counter() - started
-    abstained = NO_ANSWER in answer.text
+    result["latency_seconds"] = (
+        condense_seconds + result["retrieval_seconds"] + time.perf_counter() - started
+    )
+    if answer.model:  # empty when there were no hits and so no call
+        usage.add(answer.model, answer.input_tokens, answer.output_tokens)
     result.update(
         answer=answer.text,
         model=answer.model,
-        abstained=abstained,
-        input_tokens=answer.input_tokens,
-        output_tokens=answer.output_tokens,
-        cost_usd=cost_usd(answer.model, answer.input_tokens, answer.output_tokens),
+        abstained=answer.abstained,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cost_usd=_cost(usage),
     )
     _grade(case, answer.text, hits, models, result)
 
@@ -88,25 +116,31 @@ def _agent_case(
 ) -> dict[str, Any]:
     result: dict[str, Any] = {"id": case.id, "category": case.category, "question": case.question}
     started = time.perf_counter()
+    usage = Usage()
+    question = case.question
+    if case.history:
+        question = condense(models.client, models.small, case.history, question, usage)
+        if question != case.question:
+            result["standalone_question"] = question
     try:
-        run = run_agent(agent, conn, case.question, visibility=["public"])
+        run = run_agent(agent, conn, question, visibility=["public"])
     except (anthropic.APIError, GenerationError) as error:
         result["error"] = f"generation: {error}"
         return result
-    costs = [cost_usd(model, *tokens) for model, tokens in run.usage.by_model.items()]
-    known = [cost for cost in costs if cost is not None]
+    for model, tokens in usage.by_model.items():
+        run.usage.add(model, *tokens)
     result.update(
         latency_seconds=time.perf_counter() - started,
         answer=run.text,
         model=agent.model,
-        abstained=NO_ANSWER in run.text,
+        abstained=run.abstained,
         confidence=run.confidence,
         stop=run.stop,
         iterations=run.iterations,
         steps=run.steps,
         input_tokens=run.usage.input_tokens,
         output_tokens=run.usage.output_tokens,
-        cost_usd=sum(known) if len(known) == len(costs) else None,
+        cost_usd=_cost(run.usage),
         context_chars=sum(len(h.content) for h in run.hits),
     )
     if case.evidence and case.answerable:
@@ -173,6 +207,11 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, float]:
     if answered:
         summary["answer_rate"] = 1 - sum(r["abstained"] for r in answered) / len(answered)
     summary["abstention_accuracy"] = _mean(out_of_scope, "abstained")
+    # The two ways to get abstention wrong; lower is better.
+    refused_out_of_scope = summary["abstention_accuracy"]
+    if refused_out_of_scope is not None:
+        summary["false_answer_rate"] = 1 - refused_out_of_scope
+    summary["false_abstention_rate"] = _mean(answerable, "abstained")
     for key, name in (
         ("faithful", "faithfulness"),
         ("relevant", "relevance"),

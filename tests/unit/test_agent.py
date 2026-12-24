@@ -122,3 +122,32 @@ def test_no_tool_lets_the_model_choose_visibility() -> None:
         schema = cast(dict[str, Any], tool["input_schema"])
         assert "visibility" not in schema["properties"]
         assert schema["additionalProperties"] is False
+
+
+def test_refusal_needs_no_citation() -> None:
+    refusal = call(FINAL_TOOL, answer=NO_ANSWER, citations=[], confidence="low")
+
+    result = run(FakeClient([refusal]))
+
+    assert (result.abstained, result.stop, result.iterations) == (True, "answered", 1)
+
+
+def test_refusal_with_extra_claims_needs_a_citation() -> None:
+    claim = call(FINAL_TOOL, answer=f"It is free. {NO_ANSWER}", citations=[], confidence="low")
+
+    result = run(FakeClient([claim]), max_iterations=1)
+
+    assert (result.text, result.citations) == (NO_ANSWER, [])
+
+
+def test_low_confidence_can_count_as_abstention() -> None:
+    unsure = call(
+        FINAL_TOOL,
+        answer="30 days.",
+        citations=[{"chunk_id": 7, "quote": "within 30 days"}],
+        confidence="low",
+    )
+
+    assert not run(FakeClient([search()], [unsure])).abstained
+    result = run(FakeClient([search()], [unsure]), abstain_on_low_confidence=True)
+    assert (result.text, result.citations) == (NO_ANSWER, [])

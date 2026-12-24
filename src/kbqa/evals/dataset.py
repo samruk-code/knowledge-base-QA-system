@@ -5,7 +5,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-Category = Literal["single_doc", "multi_doc", "follow_up", "out_of_scope", "exact_term"]
+from kbqa.models import Turn
+
+Category = Literal["single_doc", "multi_doc", "follow_up", "out_of_scope", "exact_term", "conflict"]
 
 
 class Evidence(BaseModel):
@@ -13,11 +15,6 @@ class Evidence(BaseModel):
 
     doc: str
     quote: str = Field(min_length=1, max_length=200)  # must fit inside the chunk overlap
-
-
-class Turn(BaseModel):
-    role: Literal["user", "assistant"]
-    content: str
 
 
 class Case(BaseModel):

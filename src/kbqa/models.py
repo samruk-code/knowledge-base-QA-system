@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import date
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,15 @@ class SearchHit:
     title: str
     url: str
     context: str = ""  # generated description of the chunk, searched but never cited
+    last_updated: date | None = None
+
+
+@dataclass(frozen=True)
+class Turn:
+    """One earlier message of a conversation."""
+
+    role: Literal["user", "assistant"]
+    content: str
 
 
 def indexed_text(context: str, content: str) -> str:

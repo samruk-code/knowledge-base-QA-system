@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     agent_token_budget: int = 60_000
     agent_time_budget_seconds: float = 60.0
     agent_rewrite: bool = True
+    abstain_on_low_confidence: bool = False  # agent only; unmeasured
+    history_keep_turns: int = 4  # exchanges kept word for word
+    history_max_chars: int = 4000  # older ones are summarized once history passes this
 
 
 @lru_cache

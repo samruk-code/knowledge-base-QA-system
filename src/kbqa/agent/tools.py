@@ -191,6 +191,7 @@ class Toolbox:
                 "doc_id": hit.source_path,
                 "chunk_index": hit.chunk_index,
                 "title": hit.title,
+                "last_updated": hit.last_updated.isoformat() if hit.last_updated else None,
                 "content": hit.content,
             }
             for hit in hits

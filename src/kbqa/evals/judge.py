@@ -42,7 +42,10 @@ class Judgement:
 
 def judge_prompt(case: Case, answer: str, hits: list[SearchHit]) -> str:
     history = "\n".join(f"{turn.role}: {turn.content}" for turn in case.history)
-    passages = "\n\n".join(f"<passage>\n{hit.content}\n</passage>" for hit in hits)
+    passages = "\n\n".join(
+        f'<passage last_updated="{hit.last_updated or "unknown"}">\n{hit.content}\n</passage>'
+        for hit in hits
+    )
     return (
         f"<passages>\n{passages}\n</passages>\n"
         f"<conversation>\n{history}\n</conversation>\n"

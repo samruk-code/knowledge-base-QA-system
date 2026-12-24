@@ -35,8 +35,9 @@ Each step is measured against the previous one, and the results will be publishe
 
 ## Evaluation
 
-The golden set ([data/eval/golden.jsonl](data/eval/golden.jsonl)) has 42 questions:
-single-document, multi-document, follow-up, out-of-scope and exact-term lookups.
+The golden set ([data/eval/golden.jsonl](data/eval/golden.jsonl)) has 69 questions:
+single-document, multi-document, follow-up, conflicting-source, out-of-scope and exact-term
+lookups. The baseline below was measured on the first 42.
 
 ```bash
 docker compose up -d
@@ -117,6 +118,15 @@ The `ant` CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quicks
 curl -s localhost:8000/query -H 'content-type: application/json' \
   -d '{"question": "How long do I have to return an item?"}'
 ```
+
+The response has a `session_id`. Send it back to ask a follow-up:
+
+```bash
+curl -s localhost:8000/query -H 'content-type: application/json' \
+  -d '{"question": "And for Gold members?", "session_id": "<session_id>"}'
+```
+
+After pulling schema or corpus changes, run `scripts/ingest.py` again.
 
 For development: `uv run pre-commit install` and `uv run pytest` (needs the database).
 
