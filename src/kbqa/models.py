@@ -23,3 +23,9 @@ class SearchHit:
     source_path: str
     title: str
     url: str
+    context: str = ""  # generated description of the chunk, searched but never cited
+
+
+def indexed_text(context: str, content: str) -> str:
+    """What the embedder, BM25 and the reranker read for a chunk."""
+    return f"{context}\n\n{content}" if context else content

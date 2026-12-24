@@ -1,6 +1,7 @@
 """Application settings. The only module that reads environment variables."""
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -15,8 +16,13 @@ class Settings(BaseSettings):
     embedding_model: str = "Qwen/Qwen3-Embedding-0.6B"
     llm_model: str = "claude-haiku-5-5"
     judge_model: str = "claude-sonnet-5-6"  # grades answers in the eval
+    chunk_strategy: Literal["fixed", "headings"] = "fixed"
     chunk_size: int = 1200  # characters, about 300 tokens
     chunk_overlap: int = 200
+    contextual_retrieval: bool = False  # calls the Claude API once per chunk at ingest
+    retrieval_mode: Literal["dense", "bm25", "hybrid"] = "dense"
+    rerank_model: str = ""  # a cross-encoder; empty turns reranking off
+    rerank_candidates: int = 20
 
 
 @lru_cache

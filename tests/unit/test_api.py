@@ -1,31 +1,29 @@
 from collections.abc import Iterator
+from datetime import date
 
 import pytest
 from fastapi.testclient import TestClient
 
 from kbqa.api import app as api
 from kbqa.generate import Answer, Citation
+from kbqa.search import Filters
 
 
-class FakeEmbedder:
-    model = "fake"
+class FakeRetriever:
+    def __init__(self, seen: dict[str, object]) -> None:
+        self.seen = seen
 
-    def embed(self, texts: list[str], input_type: str) -> list[list[float]]:
-        return [[0.0] for _ in texts]
+    def retrieve(self, conn: object, question: str, **kwargs: object) -> list[object]:
+        self.seen.update(kwargs)
+        return []
 
 
 @pytest.fixture
-def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+def client() -> Iterator[TestClient]:
     seen: dict[str, object] = {}
-
-    def fake_search(conn: object, vector: object, **kwargs: object) -> list[object]:
-        seen.update(kwargs)
-        return []
-
-    monkeypatch.setattr(api, "search", fake_search)
     api.app.dependency_overrides = {
         api.get_connection: lambda: None,
-        api.get_embedder: FakeEmbedder,
+        api.get_retriever: lambda: FakeRetriever(seen),
         api.get_client: lambda: None,
     }
     test_client = TestClient(api.app)
@@ -39,7 +37,14 @@ def test_query_searches_public_documents_only(client: TestClient) -> None:
 
     assert response.status_code == 200
     assert response.json()["citations"] == []
-    assert client.app_state["seen"] == {"visibility": ["public"], "top_k": 5}
+    assert client.app_state["seen"] == {"visibility": ["public"], "top_k": 5, "filters": Filters()}
+
+
+def test_query_passes_metadata_filters(client: TestClient) -> None:
+    body = {"question": "Hi?", "doc_type": "policy", "updated_after": "2026-01-01"}
+
+    assert client.post("/query", json=body).status_code == 200
+    assert client.app_state["seen"]["filters"] == Filters("policy", date(2026, 1, 1))
 
 
 @pytest.mark.parametrize("body", [{"question": ""}, {"question": "q", "top_k": 11}])

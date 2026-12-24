@@ -21,4 +21,9 @@ CREATE TABLE IF NOT EXISTS chunks (
     UNIQUE (document_id, chunk_index)
 );
 
+-- Added in Phase 3. ALTER, so that databases created earlier get them too.
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS context text NOT NULL DEFAULT '';
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS tsv tsvector
+    GENERATED ALWAYS AS (to_tsvector('english', context || ' ' || content)) STORED;
+
 -- No vector index: exact search is accurate and fast at this size.

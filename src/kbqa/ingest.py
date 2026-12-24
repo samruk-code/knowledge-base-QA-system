@@ -8,14 +8,15 @@ import psycopg
 from pgvector import Vector
 
 from kbqa.chunking import Chunker
+from kbqa.contextualize import Contextualizer
 from kbqa.embeddings import Embedder
 from kbqa.loaders import load_directory
-from kbqa.models import Document
+from kbqa.models import Document, indexed_text
 
 
-def _content_hash(model: str, document: Document, chunks: list[str]) -> str:
+def _content_hash(models: list[str], document: Document, chunks: list[str]) -> str:
     parts = [
-        model,
+        *models,
         document.title,
         document.url,
         document.doc_type,
@@ -26,7 +27,11 @@ def _content_hash(model: str, document: Document, chunks: list[str]) -> str:
 
 
 def ingest_directory(
-    conn: psycopg.Connection, root: Path, chunker: Chunker, embedder: Embedder
+    conn: psycopg.Connection,
+    root: Path,
+    chunker: Chunker,
+    embedder: Embedder,
+    contextualizer: Contextualizer | None = None,
 ) -> int:
     """Return the number of documents written. Documents whose files are gone are deleted."""
     documents = load_directory(root)
@@ -36,14 +41,18 @@ def ingest_directory(
     written = 0
     for document in documents:
         chunks = chunker(document.text)
-        content_hash = _content_hash(embedder.model, document, chunks)
+        models = [embedder.model] + ([contextualizer.name] if contextualizer else [])
+        content_hash = _content_hash(models, document, chunks)
         stored = conn.execute(
             "SELECT content_hash FROM documents WHERE source_path = %s", (document.source_path,)
         ).fetchone()
         if stored and stored[0] == content_hash:
             continue
 
-        vectors = embedder.embed(chunks, "document")  # slow, so outside the transaction
+        # Both are slow, so they run outside the transaction.
+        contexts = contextualizer(document.text, chunks) if contextualizer else [""] * len(chunks)
+        texts = [indexed_text(*pair) for pair in zip(contexts, chunks, strict=True)]
+        vectors = embedder.embed(texts, "document")
         with conn.transaction():
             conn.execute("DELETE FROM documents WHERE source_path = %s", (document.source_path,))
             row = conn.execute(
@@ -64,11 +73,13 @@ def ingest_directory(
             ).fetchone()
             assert row is not None
             conn.cursor().executemany(
-                "INSERT INTO chunks (document_id, chunk_index, content, embedding) "
-                "VALUES (%s, %s, %s, %s)",
+                "INSERT INTO chunks (document_id, chunk_index, content, context, embedding) "
+                "VALUES (%s, %s, %s, %s, %s)",
                 [
-                    (row[0], index, content, Vector(vector))
-                    for index, (content, vector) in enumerate(zip(chunks, vectors, strict=True))
+                    (row[0], index, content, context, Vector(vector))
+                    for index, (content, context, vector) in enumerate(
+                        zip(chunks, contexts, vectors, strict=True)
+                    )
                 ],
             )
         written += 1

@@ -11,8 +11,9 @@ from typing import Any
 
 import anthropic
 
-from kbqa.chunking import fixed_size
+from kbqa.chunking import make_chunker
 from kbqa.config import Settings, get_settings
+from kbqa.contextualize import Contextualizer
 from kbqa.db import apply_schema, connect
 from kbqa.embeddings import LocalEmbedder
 from kbqa.evals.dataset import load_cases
@@ -20,6 +21,7 @@ from kbqa.evals.gate import make_baseline, regressions
 from kbqa.evals.review import agreement, make_sheet
 from kbqa.evals.runner import TOP_K, Models, run, summarize
 from kbqa.ingest import ingest_directory
+from kbqa.retrieval import make_retriever
 
 ROOT = Path(__file__).parents[3]
 CORPUS = ROOT / "docs" / "corpus"
@@ -35,9 +37,13 @@ def _git_commit() -> str:
     return result.stdout.strip()
 
 
-def _models(settings: Settings) -> Models:
+def _client(settings: Settings) -> anthropic.Anthropic:
     api_key = settings.anthropic_api_key.get_secret_value() or None
-    client = anthropic.Anthropic(api_key=api_key)
+    return anthropic.Anthropic(api_key=api_key)
+
+
+def _models(settings: Settings) -> Models:
+    client = _client(settings)
     for model in (settings.llm_model, settings.judge_model):
         client.models.retrieve(model)  # free, and fails here rather than once per case
     return Models(client, settings.llm_model, settings.judge_model)
@@ -48,14 +54,18 @@ def _run(args: argparse.Namespace) -> int:
     cases = [c for c in load_cases(GOLDEN) if args.subset == "all" or c.ci]
     models = None if args.retrieval_only else _models(settings)
     embedder = LocalEmbedder(settings.embedding_model)
+    retriever = make_retriever(settings, embedder)
+    contextualizer = None
+    if settings.contextual_retrieval:
+        contextualizer = Contextualizer(_client(settings), settings.llm_model)
 
     with connect(settings.database_url) as conn:
         conn.execute(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}")
         conn.execute(f"SET search_path TO {SCHEMA}, public")
         apply_schema(conn)
-        chunker = fixed_size(settings.chunk_size, settings.chunk_overlap)
-        ingest_directory(conn, CORPUS, chunker, embedder)
-        results = run(conn, embedder, cases, models, lambda line: print(line, file=sys.stderr))
+        chunker = make_chunker(settings.chunk_strategy, settings.chunk_size, settings.chunk_overlap)
+        ingest_directory(conn, CORPUS, chunker, embedder, contextualizer)
+        results = run(conn, retriever, cases, models, lambda line: print(line, file=sys.stderr))
 
     started = datetime.now(UTC)
     record: dict[str, Any] = {
@@ -65,8 +75,13 @@ def _run(args: argparse.Namespace) -> int:
             "subset": args.subset,
             "golden_sha256": hashlib.sha256(GOLDEN.read_bytes()).hexdigest(),
             "embedding_model": settings.embedding_model,
+            "chunk_strategy": settings.chunk_strategy,
             "chunk_size": settings.chunk_size,
             "chunk_overlap": settings.chunk_overlap,
+            "contextual_retrieval": settings.contextual_retrieval,
+            "retrieval_mode": settings.retrieval_mode,
+            "rerank_model": settings.rerank_model or None,
+            "rerank_candidates": settings.rerank_candidates,
             "top_k": TOP_K,
             "llm_model": models.answer if models else None,
             "judge_model": models.judge if models else None,

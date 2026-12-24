@@ -1,6 +1,7 @@
 """HTTP API."""
 
 from collections.abc import Iterator
+from datetime import date
 from functools import lru_cache
 from typing import Annotated
 
@@ -13,7 +14,8 @@ from kbqa.config import Settings, get_settings
 from kbqa.db import connect
 from kbqa.embeddings import Embedder, LocalEmbedder
 from kbqa.generate import GenerationError, generate
-from kbqa.search import search
+from kbqa.retrieval import Retriever, make_retriever
+from kbqa.search import Filters
 
 app = FastAPI(title="Knowledge Base Q&A")
 
@@ -22,6 +24,10 @@ class QueryRequest(BaseModel):
     # No `visibility` field: callers must not choose what they are allowed to see.
     question: str = Field(min_length=1, max_length=1000)
     top_k: int = Field(default=5, ge=1, le=10)
+    # Filters only narrow the search, so callers may choose them.
+    doc_type: str | None = Field(default=None, max_length=50)
+    updated_after: date | None = None
+    updated_before: date | None = None
 
 
 class CitationOut(BaseModel):
@@ -51,6 +57,11 @@ def get_embedder() -> Embedder:
 
 
 @lru_cache
+def get_retriever() -> Retriever:
+    return make_retriever(get_settings(), get_embedder())
+
+
+@lru_cache
 def get_client() -> anthropic.Anthropic:
     # None lets the SDK use an `ant auth login` sign-in.
     api_key = get_settings().anthropic_api_key.get_secret_value() or None
@@ -62,11 +73,13 @@ def query(
     request: QueryRequest,
     settings: Annotated[Settings, Depends(get_settings)],
     conn: Annotated[psycopg.Connection, Depends(get_connection)],
-    embedder: Annotated[Embedder, Depends(get_embedder)],
+    retriever: Annotated[Retriever, Depends(get_retriever)],
     client: Annotated[anthropic.Anthropic, Depends(get_client)],
 ) -> QueryResponse:
-    vector = embedder.embed([request.question], "query")[0]
-    hits = search(conn, vector, visibility=["public"], top_k=request.top_k)
+    filters = Filters(request.doc_type, request.updated_after, request.updated_before)
+    hits = retriever.retrieve(
+        conn, request.question, visibility=["public"], top_k=request.top_k, filters=filters
+    )
     try:
         answer = generate(client, settings.llm_model, request.question, hits)
     except (anthropic.APIError, GenerationError) as error:

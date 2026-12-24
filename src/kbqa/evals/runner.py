@@ -8,13 +8,12 @@ from typing import Any
 import anthropic
 import psycopg
 
-from kbqa.embeddings import Embedder
 from kbqa.evals.dataset import Case
 from kbqa.evals.judge import JudgeError, judge
 from kbqa.evals.metrics import cost_usd, percentile, recall_at_k, reciprocal_rank
 from kbqa.generate import NO_ANSWER, GenerationError, generate
 from kbqa.models import SearchHit
-from kbqa.search import search
+from kbqa.retrieval import Retriever
 
 RECALL_AT = (1, 3, 5, 10)
 TOP_K = 5  # chunks sent to the model, the same as the API's default
@@ -28,12 +27,11 @@ class Models:
 
 
 def run_case(
-    conn: psycopg.Connection, embedder: Embedder, case: Case, models: Models | None
+    conn: psycopg.Connection, retriever: Retriever, case: Case, models: Models | None
 ) -> dict[str, Any]:
     """Evaluate one case. Without `models`, only retrieval is measured."""
     started = time.perf_counter()
-    vector = embedder.embed([case.question], "query")[0]
-    hits = search(conn, vector, visibility=["public"], top_k=max(RECALL_AT))
+    hits = retriever.retrieve(conn, case.question, visibility=["public"], top_k=max(RECALL_AT))
     retrieval_seconds = time.perf_counter() - started
 
     result: dict[str, Any] = {
@@ -45,6 +43,8 @@ def run_case(
             for h in hits
         ],
         "retrieval_seconds": retrieval_seconds,
+        # Text the model would read. Bigger chunks raise recall@k by sending more of it.
+        "context_chars": sum(len(h.content) for h in hits[:TOP_K]),
     }
     if case.evidence and case.answerable:
         for k in RECALL_AT:
@@ -96,16 +96,16 @@ def _answer(case: Case, hits: list[SearchHit], models: Models, result: dict[str,
 
 def run(
     conn: psycopg.Connection,
-    embedder: Embedder,
+    retriever: Retriever,
     cases: list[Case],
     models: Models | None,
     progress: Callable[[str], None] = lambda _: None,
 ) -> list[dict[str, Any]]:
-    embedder.embed(["warm up"], "query")  # keep one-off model setup out of the latency
+    retriever.retrieve(conn, "warm up", ["public"])  # keep one-off model setup out of latency
     results = []
     for number, case in enumerate(cases, start=1):
         progress(f"[{number}/{len(cases)}] {case.id}")
-        results.append(run_case(conn, embedder, case, models))
+        results.append(run_case(conn, retriever, case, models))
     return results
 
 
@@ -132,6 +132,7 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, float]:
     ):
         summary[name] = _mean(results if key == "faithful" else answerable, key)
 
+    summary["mean_context_chars"] = _mean(results, "context_chars")
     for field, name in (("retrieval_seconds", "retrieval"), ("latency_seconds", "latency")):
         seconds = [r[field] for r in results if field in r]
         if seconds:
