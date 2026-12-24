@@ -8,8 +8,17 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
+    "anthropic>=2.25.0",
+    "beautifulsoup4>=4.15.0",
+    "fastapi>=0.168.4",
+    "pgvector>=0.5.1",
+    "psycopg[binary]>=3.3.11",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
+    "pypdf>=7.4.2",
+    "sentence-transformers>=6.3.0",
+    "torch>=2.16.0",
+    "uvicorn>=0.58.0",
 ]
 
 [build-system]
@@ -37,3 +46,12 @@ typeCheckingMode = "standard"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# CPU-only PyTorch on Linux, so CI does not download the CUDA libraries.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]

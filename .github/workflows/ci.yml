@@ -16,6 +16,17 @@ permissions:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    services:
+      db:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: user
+          POSTGRES_PASSWORD: kbqa
+          POSTGRES_DB: kbqa
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U user -d kbqa"
+          --health-interval 5s --health-timeout 3s --health-retries 10
     steps:
       - uses: actions/checkout@v4
 
@@ -34,6 +45,9 @@ jobs:
 
       - name: Type check
         run: uv run pyright
+
+      - name: Enable pgvector
+        run: psql postgresql://user:kbqa@localhost:5432/kbqa -f scripts/db/init.sql
 
       - name: Test
         run: uv run pytest

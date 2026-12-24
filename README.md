@@ -58,15 +58,26 @@ Python, FastAPI, Pydantic, Postgres with pgvector, Anthropic SDK, `uv`, `ruff`, 
 
 ## Getting started
 
-Requires [uv](https://docs.astral.sh/uv/) and Docker.
+Requires [uv](https://docs.astral.sh/uv/) and Docker. Answering questions also needs Claude
+API access.
 
 ```bash
 uv sync
-cp .env.example .env            # then add your ANTHROPIC_API_KEY
+cp .env.example .env
+ant auth login                  # or set ANTHROPIC_API_KEY in .env
 docker compose up -d            # Postgres + pgvector
-uv run pre-commit install
-uv run pytest
+uv run python scripts/ingest.py # first run downloads the embedding model (about 1.2 GB)
+uv run uvicorn kbqa.api.app:app
 ```
+
+The `ant` CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+
+```bash
+curl -s localhost:8000/query -H 'content-type: application/json' \
+  -d '{"question": "How long do I have to return an item?"}'
+```
+
+For development: `uv run pre-commit install` and `uv run pytest` (needs the database).
 
 ## Documentation
 

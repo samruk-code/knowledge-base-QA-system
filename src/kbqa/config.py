@@ -12,6 +12,10 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://user:kbqa@localhost:5432/kbqa"
     anthropic_api_key: SecretStr = SecretStr("")
     log_level: str = "INFO"
+    embedding_model: str = "Qwen/Qwen3-Embedding-0.6B"
+    llm_model: str = "claude-opus-5-6"
+    chunk_size: int = 1200  # characters, about 300 tokens
+    chunk_overlap: int = 200
 
 
 @lru_cache

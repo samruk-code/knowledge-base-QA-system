@@ -1,0 +1,79 @@
+"""HTTP API."""
+
+from collections.abc import Iterator
+from functools import lru_cache
+from typing import Annotated
+
+import anthropic
+import psycopg
+from fastapi import Depends, FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+from kbqa.config import Settings, get_settings
+from kbqa.db import connect
+from kbqa.embeddings import Embedder, LocalEmbedder
+from kbqa.generate import GenerationError, generate
+from kbqa.search import search
+
+app = FastAPI(title="Knowledge Base Q&A")
+
+
+class QueryRequest(BaseModel):
+    # No `visibility` field: callers must not choose what they are allowed to see.
+    question: str = Field(min_length=1, max_length=1000)
+    top_k: int = Field(default=5, ge=1, le=10)
+
+
+class CitationOut(BaseModel):
+    title: str
+    url: str
+    chunk_id: int
+    cited_text: str
+
+
+class QueryResponse(BaseModel):
+    answer: str
+    citations: list[CitationOut]
+    input_tokens: int
+    output_tokens: int
+
+
+def get_connection(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> Iterator[psycopg.Connection]:
+    with connect(settings.database_url) as conn:
+        yield conn
+
+
+@lru_cache
+def get_embedder() -> Embedder:
+    return LocalEmbedder(get_settings().embedding_model)
+
+
+@lru_cache
+def get_client() -> anthropic.Anthropic:
+    # None lets the SDK use an `ant auth login` sign-in.
+    api_key = get_settings().anthropic_api_key.get_secret_value() or None
+    return anthropic.Anthropic(api_key=api_key)
+
+
+@app.post("/query")
+def query(
+    request: QueryRequest,
+    settings: Annotated[Settings, Depends(get_settings)],
+    conn: Annotated[psycopg.Connection, Depends(get_connection)],
+    embedder: Annotated[Embedder, Depends(get_embedder)],
+    client: Annotated[anthropic.Anthropic, Depends(get_client)],
+) -> QueryResponse:
+    vector = embedder.embed([request.question], "query")[0]
+    hits = search(conn, vector, visibility=["public"], top_k=request.top_k)
+    try:
+        answer = generate(client, settings.llm_model, request.question, hits)
+    except (anthropic.APIError, GenerationError) as error:
+        raise HTTPException(status_code=502, detail="answer generation failed") from error
+    return QueryResponse(
+        answer=answer.text,
+        citations=[CitationOut.model_validate(c, from_attributes=True) for c in answer.citations],
+        input_tokens=answer.input_tokens,
+        output_tokens=answer.output_tokens,
+    )

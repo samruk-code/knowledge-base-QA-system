@@ -1,0 +1,25 @@
+"""Data passed between pipeline stages."""
+
+from dataclasses import dataclass
+from datetime import date
+
+
+@dataclass(frozen=True)
+class Document:
+    source_path: str  # relative to the corpus root; the document's stable identity
+    title: str
+    url: str
+    doc_type: str
+    last_updated: date | None
+    text: str
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    chunk_id: int
+    chunk_index: int
+    content: str
+    score: float
+    source_path: str
+    title: str
+    url: str
