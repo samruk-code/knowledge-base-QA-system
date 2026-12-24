@@ -1,0 +1,144 @@
+"""Run the golden set through the pipeline and summarize the results."""
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+import anthropic
+import psycopg
+
+from kbqa.embeddings import Embedder
+from kbqa.evals.dataset import Case
+from kbqa.evals.judge import JudgeError, judge
+from kbqa.evals.metrics import cost_usd, percentile, recall_at_k, reciprocal_rank
+from kbqa.generate import NO_ANSWER, GenerationError, generate
+from kbqa.models import SearchHit
+from kbqa.search import search
+
+RECALL_AT = (1, 3, 5, 10)
+TOP_K = 5  # chunks sent to the model, the same as the API's default
+
+
+@dataclass(frozen=True)
+class Models:
+    client: anthropic.Anthropic
+    answer: str
+    judge: str
+
+
+def run_case(
+    conn: psycopg.Connection, embedder: Embedder, case: Case, models: Models | None
+) -> dict[str, Any]:
+    """Evaluate one case. Without `models`, only retrieval is measured."""
+    started = time.perf_counter()
+    vector = embedder.embed([case.question], "query")[0]
+    hits = search(conn, vector, visibility=["public"], top_k=max(RECALL_AT))
+    retrieval_seconds = time.perf_counter() - started
+
+    result: dict[str, Any] = {
+        "id": case.id,
+        "category": case.category,
+        "question": case.question,
+        "retrieved": [
+            {"doc": h.source_path, "chunk_index": h.chunk_index, "score": round(h.score, 4)}
+            for h in hits
+        ],
+        "retrieval_seconds": retrieval_seconds,
+    }
+    if case.evidence and case.answerable:
+        for k in RECALL_AT:
+            result[f"recall@{k}"] = recall_at_k(hits, case.evidence, k)
+        result["reciprocal_rank"] = reciprocal_rank(hits, case.evidence)
+    if models:
+        _answer(case, hits[:TOP_K], models, result)
+    return result
+
+
+def _answer(case: Case, hits: list[SearchHit], models: Models, result: dict[str, Any]) -> None:
+    # API failures land in `error`, so they are never counted as wrong answers.
+    started = time.perf_counter()
+    try:
+        # The pipeline is single-turn: it does not see `case.history` yet (Phase 5).
+        answer = generate(models.client, models.answer, case.question, hits)
+    except (anthropic.APIError, GenerationError) as error:
+        result["error"] = f"generation: {error}"
+        return
+    result["latency_seconds"] = result["retrieval_seconds"] + time.perf_counter() - started
+    abstained = NO_ANSWER in answer.text
+    result.update(
+        answer=answer.text,
+        model=answer.model,
+        abstained=abstained,
+        input_tokens=answer.input_tokens,
+        output_tokens=answer.output_tokens,
+        cost_usd=cost_usd(answer.model, answer.input_tokens, answer.output_tokens),
+    )
+
+    if abstained:  # nothing to judge: right for out-of-scope questions, wrong otherwise
+        if case.answerable:
+            result.update(relevant=False, correct=False)
+        return
+    try:
+        judgement = judge(models.client, models.judge, case, answer.text, hits)
+    except (anthropic.APIError, JudgeError) as error:
+        result["error"] = f"judge: {error}"
+        return
+    result.update(
+        faithful=judgement.verdict.faithful,
+        relevant=judgement.verdict.relevant,
+        correct=judgement.verdict.correct,
+        judge_reasoning=judgement.verdict.reasoning,
+        judge_input=[h.content for h in hits],
+        judge_cost_usd=cost_usd(models.judge, judgement.input_tokens, judgement.output_tokens),
+    )
+
+
+def run(
+    conn: psycopg.Connection,
+    embedder: Embedder,
+    cases: list[Case],
+    models: Models | None,
+    progress: Callable[[str], None] = lambda _: None,
+) -> list[dict[str, Any]]:
+    embedder.embed(["warm up"], "query")  # keep one-off model setup out of the latency
+    results = []
+    for number, case in enumerate(cases, start=1):
+        progress(f"[{number}/{len(cases)}] {case.id}")
+        results.append(run_case(conn, embedder, case, models))
+    return results
+
+
+def _mean(rows: list[dict[str, Any]], key: str) -> float | None:
+    values = [float(row[key]) for row in rows if row.get(key) is not None]
+    return sum(values) / len(values) if values else None
+
+
+def summarize(results: list[dict[str, Any]]) -> dict[str, float]:
+    """Aggregate per-case results. Metrics with no data are left out."""
+    answerable = [r for r in results if r["category"] != "out_of_scope"]
+    out_of_scope = [r for r in results if r["category"] == "out_of_scope"]
+    summary = {f"recall@{k}": _mean(results, f"recall@{k}") for k in RECALL_AT}
+    summary["mrr"] = _mean(results, "reciprocal_rank")
+
+    answered = [r for r in answerable if "abstained" in r]
+    if answered:
+        summary["answer_rate"] = 1 - sum(r["abstained"] for r in answered) / len(answered)
+    summary["abstention_accuracy"] = _mean(out_of_scope, "abstained")
+    for key, name in (
+        ("faithful", "faithfulness"),
+        ("relevant", "relevance"),
+        ("correct", "correctness"),
+    ):
+        summary[name] = _mean(results if key == "faithful" else answerable, key)
+
+    for field, name in (("retrieval_seconds", "retrieval"), ("latency_seconds", "latency")):
+        seconds = [r[field] for r in results if field in r]
+        if seconds:
+            summary[f"{name}_p50_s"] = percentile(seconds, 50)
+            summary[f"{name}_p95_s"] = percentile(seconds, 95)
+    for key in ("input_tokens", "output_tokens", "cost_usd", "judge_cost_usd"):
+        summary[f"mean_{key}"] = _mean(results, key)
+    if any("error" in r for r in results):
+        summary["errors"] = sum("error" in r for r in results)
+    return {name: value for name, value in summary.items() if value is not None}

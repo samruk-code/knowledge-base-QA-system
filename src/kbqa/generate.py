@@ -33,6 +33,7 @@ class Answer:
     citations: list[Citation]
     input_tokens: int
     output_tokens: int
+    model: str = ""  # the model that served it, which a fallback can change
 
 
 def _search_result(hit: SearchHit) -> BetaSearchResultBlockParam:
@@ -87,4 +88,5 @@ def generate(
         list(citations.values()),
         response.usage.input_tokens,
         response.usage.output_tokens,
+        response.model,
     )

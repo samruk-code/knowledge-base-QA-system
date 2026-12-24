@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     embedding_model: str = "Qwen/Qwen3-Embedding-0.6B"
     llm_model: str = "claude-opus-5-6"
+    judge_model: str = "claude-opus-5-6"  # grades answers in the eval
     chunk_size: int = 1200  # characters, about 300 tokens
     chunk_overlap: int = 200
 

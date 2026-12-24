@@ -12,6 +12,7 @@ HIT = SearchHit(7, 0, "Returns: 30 days.", 0.9, "policy.md", "Policies", "kb://p
 
 def fake_client(stop_reason: str, content: list[Any]) -> anthropic.Anthropic:
     response = SimpleNamespace(
+        model="model",
         stop_reason=stop_reason,
         content=content,
         usage=SimpleNamespace(input_tokens=10, output_tokens=5),

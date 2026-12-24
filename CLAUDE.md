@@ -9,6 +9,7 @@ grounded citations and abstains when evidence is missing. See `ROADMAP.md` for p
 ```bash
 uv sync                          # install deps
 uv run pytest                    # tests (integration tests need the database)
+uv run python -m kbqa.evals run --retrieval-only  # eval; drop the flag to judge answers (costs money)
 uv run ruff check . --fix        # lint
 uv run ruff format .             # format
 uv run pyright                   # type check
@@ -23,6 +24,7 @@ locally before pushing.
 ## Layout
 
 - `src/kbqa/`: the package. `config.py` holds settings.
+- `src/kbqa/evals/`: eval harness (ADR 0004).
 - `tests/unit/`, `tests/integration/`: fast tests vs. tests needing Postgres.
 - `docs/corpus/`: the synthetic "Man's Fashion" corpus (see ADR 0002).
 - `docs/decisions/`: numbered ADRs.

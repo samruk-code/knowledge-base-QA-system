@@ -51,3 +51,15 @@ jobs:
 
       - name: Test
         run: uv run pytest
+
+      - name: Cache the embedding model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-Qwen3-Embedding-0.6B
+
+      # Retrieval only: deterministic, free and needs no API key (ADR 0004).
+      - name: Eval gate
+        run: >-
+          uv run python -m kbqa.evals run --retrieval-only --subset ci
+          --baseline data/eval/ci_baseline.json

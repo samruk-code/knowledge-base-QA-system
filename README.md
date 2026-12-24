@@ -33,6 +33,47 @@ Each step is measured against the previous one, and the results will be publishe
 | Substantive answer rate | > 85% |
 | PII leaks in output | 0 |
 
+## Evaluation
+
+The golden set ([data/eval/golden.jsonl](data/eval/golden.jsonl)) has 42 questions:
+single-document, multi-document, follow-up, out-of-scope and exact-term lookups.
+
+```bash
+docker compose up -d
+uv run python -m kbqa.evals run                   # full scorecard, calls the Claude API
+uv run python -m kbqa.evals run --retrieval-only  # free, no API key
+```
+
+Each run prints a table and is saved to `data/eval/runs/`. To check the judge, label a sample
+of its verdicts and compare:
+
+```bash
+uv run python -m kbqa.evals review data/eval/runs/<run>.json
+uv run python -m kbqa.evals agreement data/eval/runs/<run>.json data/eval/runs/<run>.review.json
+```
+
+CI runs an 11-question retrieval subset and fails if a metric drops more than 0.05 below
+[data/eval/ci_baseline.json](data/eval/ci_baseline.json). After an intended change, refresh it
+with `--subset ci --retrieval-only --baseline data/eval/ci_baseline.json --update-baseline`.
+
+### Baseline (Phase 1 naive RAG, 2026-12-24)
+
+Dense search, 1200-character chunks with 200 overlap, `Qwen3-Embedding-0.6B`, 42 questions
+(36 with evidence to retrieve).
+
+| Metric | Value |
+|---|---|
+| recall@1 | 56.9% |
+| recall@3 | 84.7% |
+| recall@5 | 95.8% |
+| recall@10 | 100% |
+| MRR | 0.780 |
+| Retrieval latency P50 / P95 (Apple M3) | 31 ms / 46 ms |
+
+Answer metrics (faithfulness, relevance, correctness, abstention), end-to-end latency and
+cost have **not been measured yet**. The corpus is tiny, so recall looks better than it
+would at real scale.
+
 ## Planned stack
 
 Python, FastAPI, Pydantic, Postgres with pgvector, Anthropic SDK, `uv`, `ruff`, `pytest`, Docker Compose, GitHub Actions. This may change; decisions will be recorded in `docs/decisions/`.
